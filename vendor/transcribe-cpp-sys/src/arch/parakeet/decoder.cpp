@@ -287,8 +287,6 @@ bool build_pred_weights(HostPredictor & p, const ParakeetPredictor & src) {
     return true;
 }
 
-}  // namespace
-
 // Q8_0 weight rows times an fp32 vector. ggml's own Q8_0 mul_mat would
 // quantize the vector to Q8_0 as well; this keeps it fp32, so the result
 // matches the dequantized fp32 matmul up to summation order while reading
@@ -446,8 +444,8 @@ void affine_q8_0(ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
 // on the same threadpool as the pred LSTM and enc_proj. Inputs are the
 // predictor output and this frame's precomputed enc projection; output is
 // the logits. Built fresh per decode call (reentrant); weights are the
-// shared resident HostJoint tensors.
-namespace {
+// shared resident HostJoint tensors. With Q8_0 weights the four steps run
+// as two fused ops (joint_hidden_q8_0, affine_q8_0).
 
 struct JointGraph {
     ggml_context *        ctx     = nullptr;
