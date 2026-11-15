@@ -10,27 +10,28 @@ November 15, 2026. Baseline: `1669514` (engine `6c7304e`). Measured with `parake
 4. **Batched token confidences.** The TDT entropy confidence over all 8,193 logits ran serially for every emitted token. Tokens now queue their logits and are scored up to 64 at a time on the decoder pool with the same function.
 5. **32-bit index math in Metal's direct `conv_2d`.** The kernel decomposed every output index with 64-bit division and built every tap's byte offset with 64-bit multiplies, both emulated on the GPU. When the output count and buffer extents fit in 32 bits the same arithmetic now runs in 32 bits. The pre-encode conv0 (1 to 256 channels) drops from 0.76 to 0.19 ms for 2.4 s of audio and from 3.2 to 0.7 ms for 9.6 s. Only Parakeet uses this op in this engine.
 6. **Copy instead of a 1x1 im2col.** The kestrel pre-encode runs its two pointwise convs through `conv_2d_f32`, whose im2col only transposes the input for a 1x1 kernel but launches one GPU thread per output pixel. A permuted `ggml_cont` produces the same bytes. Only kestrel-masked Parakeet models reach this helper.
+7. **Faster Metal concurrency reorder.** When the scheduler splits a graph, Metal reorders nodes for concurrency. Each check recomputed the nodes' memory ranges and scanned source ranges that cannot conflict with a source. Ranges are now computed once per node and sources and destinations are stored apart. The predicate is unchanged and the reordered node sequence is identical for Parakeet ultra and unified-en, GigaAM, Whisper and Qwen3. Per encoder run it drops from 0.75 to 0.39 ms on parakeet-ultra and from 1.71 to 0.89 ms on unified-en; the other families gain a little too.
 
-Changes 2 to 6 leave the transcripts unchanged. A build with changes 2 to 4 only matches baseline text, language and segments on all 965 parakeet-ultra clips below. All 5,644 token confidences on the 300-clip manifest are bit-identical before and after each of changes 4, 5 and 6, and adding 5 and 6 changed none of the 965 results for either model.
+Changes 2 to 7 leave the transcripts unchanged. A build with changes 2 to 4 only matches baseline text, language and segments on all 965 parakeet-ultra clips below. All 5,644 token confidences on the 300-clip manifest are bit-identical before and after each of changes 4, 5 and 6, and adding 5, 6 and 7 changed none of the 965 results for either model.
 
-Shared code touched: `ggml/include/ggml.h` (the new hint value), `ggml-metal-common.cpp` (the row limit when the hint is set), `ggml-metal/kernels/conv.metal` (bit-identical) and `conformer/conformer.cpp` (`conv_2d_f32`, bit-identical, Parakeet kestrel only). Every other backend compares the hint field only with `GGML_HINT_SRC0_IS_HADAMARD`, so the new value is inert there. No mel, session or Rust code changed.
+Shared code touched: `ggml/include/ggml.h` (the new hint value), `ggml-metal-common.cpp` (the row limit when the hint is set), `ggml-metal/kernels/conv.metal` (bit-identical), the concurrency reorder in `ggml-metal-common.cpp` (identical node order) and `conformer/conformer.cpp` (`conv_2d_f32`, bit-identical, Parakeet kestrel only). Every other backend compares the hint field only with `GGML_HINT_SRC0_IS_HADAMARD`, so the new value is inert there. No mel, session or Rust code changed.
 
 ## Results
 
-Other agents shared the machine, so runs of whole manifests drifted by up to 2.5x within minutes. The numbers below therefore interleave finely: the 300-clip manifest is split into 30 chunks of 10 clips, each run with an excluded warmup clip, in baseline/candidate/candidate/baseline order per chunk (the second pass reversed it). Each clip's latency is the mean of its two runs per build. In the second pass the baseline matched the reference baseline report (30.42 ms median, 59.34 ms p90).
+Other agents shared the machine, so runs of whole manifests drifted by up to 2.5x within minutes. The numbers below therefore interleave finely: the 300-clip manifest is split into 30 chunks of 10 clips, each run with an excluded warmup clip, in baseline/candidate/candidate/baseline order per chunk (the second pass reversed it). Each clip's latency is the mean of its two runs per build. In both passes the baseline was close to the reference baseline report (30.42 ms median, 59.34 ms p90).
 
 | parakeet-ultra, 300 clips | Baseline | Candidate |
 | --- | ---: | ---: |
-| Median latency, pass 1 | 33.28 ms | 24.31 ms (-26.9%) |
-| p90 latency, pass 1 | 82.38 ms | 54.36 ms (-34.0%) |
-| Median latency, pass 2 | 31.02 ms | 23.23 ms (-25.1%) |
-| p90 latency, pass 2 | 58.41 ms | 46.12 ms (-21.0%) |
-| Clips faster, pass 1 / pass 2 | | 288/300, 299/300 |
-| Median encoder, pass 2 | 23.17 ms | 17.69 ms |
-| Median decoder, pass 2 | 5.48 ms | 3.02 ms |
-| Median model load, pass 2 | 65.2 ms | 59.2 ms |
+| Median latency, pass 1 | 31.57 ms | 22.99 ms (-27.2%) |
+| p90 latency, pass 1 | 61.88 ms | 49.00 ms (-20.8%) |
+| Median latency, pass 2 | 31.37 ms | 23.37 ms (-25.5%) |
+| p90 latency, pass 2 | 58.27 ms | 48.01 ms (-17.6%) |
+| Clips faster, pass 1 / pass 2 | | 297/300, 300/300 |
+| Median encoder, pass 1 | 23.11 ms | 17.71 ms |
+| Median decoder, pass 1 | 6.07 ms | 3.19 ms |
+| Median model load, pass 1 / pass 2 | 71.7 / 76.7 ms | 66.5 / 70.4 ms |
 
-parakeet-unified-en-0.6b, the default English route (same code, RNN-T head, no kestrel masking), with `--language en` as the app passes it: median 33.79 ms to 27.35 ms (-19.1%), p90 59.75 ms to 54.90 ms (-8.1%), faster on 292/300 clips.
+parakeet-unified-en-0.6b, the default English route (same code, RNN-T head, no kestrel masking), with `--language en` as the app passes it: median 33.75 ms to 26.26 ms (-22.2%), p90 60.21 ms to 54.19 ms (-10.0%), faster on 297/300 clips.
 
 Encoder compute by encoder length for change 1 alone (frames are 80 ms; `TRANSCRIBE_PERF_DEBUG=all`):
 
@@ -63,7 +64,7 @@ Other families with the final build, baseline against candidate: Whisper large-v
 ## Not done
 
 - `mul_mm` above 48 rows is latency bound: few threadgroups, each looping over all of K. A two-way K split measured 18% faster on the 1024x4096 matmuls. A split-K tensor kernel would help clips longer than 4 s and p90.
-- Session setup costs about 1.7 ms per recording: graph splitting (0.95 ms, mostly Metal's concurrency reordering) and buffer allocation. Fresh sessions per dictation repeat it.
+- Session setup still costs about 1.3 ms per recording: graph splitting (now about 0.6 ms) and buffer allocation (0.4 to 0.7 ms). Fresh sessions per dictation repeat it.
 - The first recording compiles about 28 Metal pipelines (about 18 ms). The app preloads models off the critical path, so an opt-in warmup at preload would hide that.
-- The decoder still creates its thread pool per decode call (about 0.35 ms).
+- The decoder still creates and joins its thread pool per decode call (about 0.1 ms to build, most of the remaining 0.3 ms to tear down). A model-owned pool would save that but keep idle threads alive in the app.
 - `tests/whisper-native/mmap.cpp` and `tests/canary-native/conformer.cpp` no longer compile against the merged 0.4.2 engine (`transcribe-weights-mmap.h` and `rel_shift_view` are gone); this predates these changes.
