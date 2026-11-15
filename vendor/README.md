@@ -6,7 +6,7 @@ Keep these directories in the repository. The root `Cargo.toml` uses them throug
 
 [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) is Handy's speech recognition layer. Pyzhscriber uses its Rust bindings and native implementation for local inference. Credit belongs to the Handy and transcribe.cpp authors; their MIT notices are preserved in the vendored license files.
 
-`transcribe-cpp/` and `transcribe-cpp-sys/` contain the published 0.4.1 crates with local extensions for constrained Whisper language detection, Core ML encoder support, Whisper and Canary inference optimizations, and loading pre-compiled ggml Metal libraries in the embedded build. Weight memory mapping is upstream's. Native sources, GGML, and their license files are included. See [Whisper inference performance](../docs/whisper-performance.md) for the optimizations and comparison tools.
+`transcribe-cpp/` and `transcribe-cpp-sys/` contain the published 0.4.2 crates (plus upstream commit adfc502) with local extensions for constrained Whisper language detection, Core ML encoder support, Whisper and Canary inference optimizations, and loading pre-compiled ggml Metal libraries in the embedded build. Weight memory mapping is upstream's. Native sources, GGML, and their license files are included. See [Whisper inference performance](../docs/whisper-performance.md) for the optimizations and comparison tools.
 
 ## GPUI
 
