@@ -9,7 +9,7 @@ The Whisper optimizations preserve the installed model weights, encoder precisio
 - When Whisper needs no minimum-length padding and pre-emphasis is disabled, FFT windows also borrow the original PCM. Only boundary samples need reflection or zero handling. Other configurations and inputs that overlap the output retain the copying path.
 - Core ML can write into an existing CPU/shared Metal encoder-output buffer. Models that reject or ignore the offered output backing retain a copying fallback.
 - Automatic language detection projects only the aligned span containing allowed language tokens. Its existing F32 cross-attention projections also populate the persistent cache, avoiding a second projection pass.
-- Prompt decoding projects the SOT row needed for no-speech detection and the final row needed for token selection. Every prompt position still participates in the transformer and KV cache. Validation dumps retain the full projection.
+- Without prompt, history or prefix tokens, prompt decoding projects only the SOT row needed for no-speech detection and the final row needed for token selection. Every prompt position still participates in the transformer and KV cache. With an initial prompt, vocabulary, long-form history or transcript prefix the full projection runs: the row count selects the Metal matrix kernel, and the selective shape changed decoding decisions against upstream there. Validation dumps retain the full projection.
 - Greedy token selection uses independent maximum lanes followed by the first matching token. The scalar exponentials, accumulation order, rounding, tie behavior, and nonfinite fallbacks remain intact. Timestamp processing skips masks that have already been applied.
 - The native encoder avoids redundant convolution transposes and lets supported CPU/Metal flash-attention kernels read strided Q views. K/V remain contiguous for Metal's padding requirements.
 - Weight loading reads directly into ordinary CPU and shared Metal buffers. Other buffer types retain their `tensor_set` path, including backends that transform weight storage.
@@ -84,5 +84,17 @@ python3 scripts/test-whisper-native.py \
   target/release/build/transcribe-cpp-sys-<id>/out \
   --baseline-source /path/to/unchanged/transcribe-cpp-sys
 ```
+
+## Native Metal encoder and decoder (November 2026)
+
+These changes target the native Metal path (no Core ML companion) and keep every result bitwise identical to the separate kernels they replace:
+
+- Flash attention with F32 K/V, head size 64 and no mask (the Whisper encoder: 1500 queries and keys, 20 heads) holds 32 queries per threadgroup instead of 8 and keeps the output accumulators in registers. Each K/V tile is loaded once for four query blocks; every 8x8 tile keeps the single-block accumulation order.
+- Matrix multiplications followed by a bias add, optionally followed by GELU-erf or a residual add, run as one dispatch on the tensor-API mat-mat kernel (encoder) and the few-row MMA kernel (decoder steps, prompt pass). The store applies the same float operations in the same order as the separate kernels.
+- The app runs one second of silence through a fresh session after a model loads during preload, which starts when recording starts.
+
+The remaining encoder time is near the hardware limits for these numerics. Q8_0 matrix multiplications run at 12 to 15 TFLOPS on the tensor units, which truncate the F32 activations to a 10-bit mantissa; output tile shapes and A-tile double buffering changed nothing measurable. Attention runs its QK and PV products at about 7 TFLOPS of FP32 MMA. A faster kernel would need F16 activations or reduced encoder context, which change outputs.
+
+Measured on an Apple M5 Pro while other benchmarks shared the GPU, so absolute numbers vary by tens of milliseconds between runs. In the least disturbed baseline/candidate/candidate/baseline round over 60 local recordings, the median latency went from 279 and 281 ms to 238 and 239 ms (15%), and p90 from 300 ms to 255 and 260 ms. With a five-term custom-words prompt the medians went from 313 and 311 ms to 274 and 271 ms. Encoder attention alone fell from 94 to 68 ms per 30-second window in a kernel microbenchmark, and decoder steps take about 0.1 ms less GPU time per token. The first dictation after loading matches later ones once the warm-up ran. The scheduler buffer shrank from 67.5 to 52.1 MB, but the sampled peak physical footprint rose by about 3.5 MiB (2%), from the new allocation order and the extra fused pipeline variants. Every output matched the previous engine on 300 local recordings for Whisper large-v3-turbo, Parakeet and Qwen3-ASR, and on 60 recordings with the custom-words prompt.
 
 On the development Mac, the command-line tools selected a macOS 27 SDK that the installed linker could not read. Builds and native checks used the matching Xcode SDK through `SDKROOT`; no global toolchain setting was changed.
