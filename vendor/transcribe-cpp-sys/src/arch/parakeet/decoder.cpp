@@ -38,6 +38,10 @@
 #    endif
 #endif
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#    include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -108,12 +112,39 @@ bool read_tensor_to_f32(const ggml_tensor * t, std::vector<float> & out) {
     return true;
 }
 
-// Make the joint network's weights resident as fp32 ggml tensors on the
-// model: enc / pred / out projections. Built once at load. out_w is
-// dequantized from the model tensor src_out_w; the rest come from the
-// host mirrors, freed here once uploaded. On failure frees partial state
+// Per-step matvec weights stay Q8_0 when the model ships them that way
+// (see q8_0_matvec); every other type is dequantized to fp32 for ggml's
+// mul_mat.
+ggml_type matvec_type(const ggml_tensor * src) {
+    return src->type == GGML_TYPE_Q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
+}
+
+// Fill a resident tensor from a model tensor: raw bytes when the types
+// match, else dequantized to fp32 (dst must then be F32).
+bool copy_resident(ggml_tensor * dst, const ggml_tensor * src) {
+    if (ggml_nelements(dst) != ggml_nelements(src)) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: tensor \"%s\" has %lld elements, expected %lld",
+                src->name, static_cast<long long>(ggml_nelements(src)), static_cast<long long>(ggml_nelements(dst)));
+        return false;
+    }
+    if (dst->type == src->type) {
+        std::vector<uint8_t> raw(ggml_nbytes(src));
+        ggml_backend_tensor_get(src, raw.data(), 0, raw.size());
+        ggml_backend_tensor_set(dst, raw.data(), 0, raw.size());
+        return true;
+    }
+    std::vector<float> tmp;
+    if (dst->type != GGML_TYPE_F32 || !read_tensor_to_f32(src, tmp)) {
+        return false;
+    }
+    ggml_backend_tensor_set(dst, tmp.data(), 0, tmp.size() * sizeof(float));
+    return true;
+}
+
+// Make the joint network's weights resident on the model: enc / pred /
+// out projections. Built once at load. On failure frees partial state
 // and returns false (w_ready stays false → hard decode error).
-bool build_joint_weight(HostJoint & j, const ggml_tensor * src_out_w) {
+bool build_joint_weight(HostJoint & j, const ParakeetJoint & src) {
     const int joint_h = j.joint_h;
     const int joint_n = j.joint_n;
 
@@ -159,9 +190,9 @@ bool build_joint_weight(HostJoint & j, const ggml_tensor * src_out_w) {
 
     j.g_enc_w  = ggml_new_tensor_2d(j.w_ctx, GGML_TYPE_F32, j.d_enc, joint_h);
     j.g_enc_b  = ggml_new_tensor_1d(j.w_ctx, GGML_TYPE_F32, joint_h);
-    j.g_pred_w = ggml_new_tensor_2d(j.w_ctx, GGML_TYPE_F32, j.pred_hidden, joint_h);
+    j.g_pred_w = ggml_new_tensor_2d(j.w_ctx, matvec_type(src.pred_w), j.pred_hidden, joint_h);
     j.g_pred_b = ggml_new_tensor_1d(j.w_ctx, GGML_TYPE_F32, joint_h);
-    j.gw_w     = ggml_new_tensor_2d(j.w_ctx, GGML_TYPE_F32, joint_h, joint_n);
+    j.gw_w     = ggml_new_tensor_2d(j.w_ctx, matvec_type(src.out_w), joint_h, joint_n);
     j.gw_b     = ggml_new_tensor_1d(j.w_ctx, GGML_TYPE_F32, joint_n);
 
     j.w_buf = ggml_backend_alloc_ctx_tensors(j.w_ctx, j.w_backend);
@@ -169,38 +200,22 @@ bool build_joint_weight(HostJoint & j, const ggml_tensor * src_out_w) {
         return fail();
     }
 
-    // out_w: dequantize the model tensor to fp32 once.
-    {
-        std::vector<float> tmp;
-        if (!read_tensor_to_f32(src_out_w, tmp)) {
-            return fail();
-        }
-        ggml_backend_tensor_set(j.gw_w, tmp.data(), 0, tmp.size() * sizeof(float));
+    if (!copy_resident(j.g_enc_w, src.enc_w) || !copy_resident(j.g_enc_b, src.enc_b) ||
+        !copy_resident(j.g_pred_w, src.pred_w) || !copy_resident(j.g_pred_b, src.pred_b) ||
+        !copy_resident(j.gw_w, src.out_w) || !copy_resident(j.gw_b, src.out_b)) {
+        return fail();
     }
-    // The rest come from the host mirrors.
-    ggml_backend_tensor_set(j.g_enc_w, j.enc_w.data(), 0, j.enc_w.size() * sizeof(float));
-    ggml_backend_tensor_set(j.g_enc_b, j.enc_b.data(), 0, j.enc_b.size() * sizeof(float));
-    ggml_backend_tensor_set(j.g_pred_w, j.pred_w.data(), 0, j.pred_w.size() * sizeof(float));
-    ggml_backend_tensor_set(j.g_pred_b, j.pred_b.data(), 0, j.pred_b.size() * sizeof(float));
-    ggml_backend_tensor_set(j.gw_b, j.out_b.data(), 0, j.out_b.size() * sizeof(float));
-
-    // Host mirrors are now resident in ggml — release them (load-time scratch).
-    std::vector<float>().swap(j.enc_w);
-    std::vector<float>().swap(j.enc_b);
-    std::vector<float>().swap(j.pred_w);
-    std::vector<float>().swap(j.pred_b);
-    std::vector<float>().swap(j.out_b);
 
     j.w_ready = true;
     return true;
 }
 
-// Make the predictor LSTM weights resident as fp32 ggml tensors for the
-// per-call PredGraph. Built once at load. ne is [pred_hidden, 4*pred_hidden]
-// for Wx/Wh (row-major [4*H, H] host bytes as a mul_mat operand) and
-// [4*pred_hidden] for the bias. On failure frees partial state and returns
-// false (lstm_ready stays false → hard decode error).
-bool build_pred_weights(HostPredictor & p) {
+// Make the predictor LSTM weights resident for the per-call PredGraph.
+// Built once at load. ne is [pred_hidden, 4*pred_hidden] for Wx/Wh
+// (row-major [4*H, H] as a mul_mat operand) and [4*pred_hidden] for the
+// bias. On failure frees partial state and returns false (lstm_ready
+// stays false → hard decode error).
+bool build_pred_weights(HostPredictor & p, const ParakeetPredictor & src) {
     const int H      = p.pred_hidden;
     const int four_H = 4 * H;
     const int L      = static_cast<int>(p.lstm.size());
@@ -248,8 +263,8 @@ bool build_pred_weights(HostPredictor & p) {
 
     for (int l = 0; l < L; ++l) {
         auto & lh = p.lstm[l];
-        lh.g_Wx   = ggml_new_tensor_2d(p.lstm_w_ctx, GGML_TYPE_F32, H, four_H);
-        lh.g_Wh   = ggml_new_tensor_2d(p.lstm_w_ctx, GGML_TYPE_F32, H, four_H);
+        lh.g_Wx   = ggml_new_tensor_2d(p.lstm_w_ctx, matvec_type(src.lstm[l].Wx), H, four_H);
+        lh.g_Wh   = ggml_new_tensor_2d(p.lstm_w_ctx, matvec_type(src.lstm[l].Wh), H, four_H);
         lh.g_b    = ggml_new_tensor_1d(p.lstm_w_ctx, GGML_TYPE_F32, four_H);
     }
 
@@ -259,14 +274,11 @@ bool build_pred_weights(HostPredictor & p) {
     }
 
     for (int l = 0; l < L; ++l) {
-        auto & lh = p.lstm[l];
-        ggml_backend_tensor_set(lh.g_Wx, lh.Wx.data(), 0, lh.Wx.size() * sizeof(float));
-        ggml_backend_tensor_set(lh.g_Wh, lh.Wh.data(), 0, lh.Wh.size() * sizeof(float));
-        ggml_backend_tensor_set(lh.g_b, lh.b.data(), 0, lh.b.size() * sizeof(float));
-        // Host mirrors now resident in ggml — release them.
-        std::vector<float>().swap(lh.Wx);
-        std::vector<float>().swap(lh.Wh);
-        std::vector<float>().swap(lh.b);
+        auto &       lh = p.lstm[l];
+        const auto & lw = src.lstm[l];
+        if (!copy_resident(lh.g_Wx, lw.Wx) || !copy_resident(lh.g_Wh, lw.Wh) || !copy_resident(lh.g_b, lw.b)) {
+            return fail();
+        }
     }
 
     p.lstm_ready = true;
@@ -274,6 +286,82 @@ bool build_pred_weights(HostPredictor & p) {
 }
 
 }  // namespace
+
+// Q8_0 weight rows times an fp32 vector. ggml's own Q8_0 mul_mat would
+// quantize the vector to Q8_0 as well; this keeps it fp32, so the result
+// matches the dequantized fp32 matmul up to summation order while reading
+// a quarter of the bytes.
+struct Q8Block {
+    ggml_fp16_t d;
+    int8_t      qs[32];
+};
+
+static_assert(sizeof(Q8Block) == 34, "Q8_0 block layout");
+
+float dot_q8_0_f32(const Q8Block * w, const float * x, int n_blocks) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int b = 0; b < n_blocks; ++b, x += 32) {
+        const int8x16_t q0 = vld1q_s8(w[b].qs);
+        const int8x16_t q1 = vld1q_s8(w[b].qs + 16);
+        const int16x8_t h0 = vmovl_s8(vget_low_s8(q0));
+        const int16x8_t h1 = vmovl_high_s8(q0);
+        const int16x8_t h2 = vmovl_s8(vget_low_s8(q1));
+        const int16x8_t h3 = vmovl_high_s8(q1);
+        auto lo = [](int16x8_t h) { return vcvtq_f32_s32(vmovl_s16(vget_low_s16(h))); };
+        auto hi = [](int16x8_t h) { return vcvtq_f32_s32(vmovl_high_s16(h)); };
+        float32x4_t s0 = vmulq_f32(lo(h0), vld1q_f32(x));
+        float32x4_t s1 = vmulq_f32(hi(h0), vld1q_f32(x + 4));
+        s0             = vfmaq_f32(s0, lo(h1), vld1q_f32(x + 8));
+        s1             = vfmaq_f32(s1, hi(h1), vld1q_f32(x + 12));
+        s0             = vfmaq_f32(s0, lo(h2), vld1q_f32(x + 16));
+        s1             = vfmaq_f32(s1, hi(h2), vld1q_f32(x + 20));
+        s0             = vfmaq_f32(s0, lo(h3), vld1q_f32(x + 24));
+        s1             = vfmaq_f32(s1, hi(h3), vld1q_f32(x + 28));
+        __fp16 d;  // a native conversion; ggml_fp16_to_fp32 is an out-of-line call
+        std::memcpy(&d, &w[b].d, sizeof(d));
+        acc0           = vfmaq_n_f32(acc0, s0, d);
+        acc1           = vfmaq_n_f32(acc1, s1, d);
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+    float acc = 0.0f;
+    for (int b = 0; b < n_blocks; ++b, x += 32) {
+        float s = 0.0f;
+        for (int k = 0; k < 32; ++k) {
+            s += static_cast<float>(w[b].qs[k]) * x[k];
+        }
+        acc += ggml_fp16_to_fp32(w[b].d) * s;
+    }
+    return acc;
+#endif
+}
+
+// GGML_OP_CUSTOM body: dst[r] = W[r] . x, rows split across the pool.
+void q8_0_matvec(ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
+    const ggml_tensor * w        = dst->src[0];
+    const float *       x        = static_cast<const float *>(dst->src[1]->data);
+    float *             y        = static_cast<float *>(dst->data);
+    const int64_t       rows     = w->ne[1];
+    const int           n_blocks = static_cast<int>(w->ne[0] / 32);
+    const int64_t       per      = (rows + nth - 1) / nth;
+    const int64_t       r_end    = std::min(rows, (ith + 1) * per);
+    for (int64_t r = ith * per; r < r_end; ++r) {
+        y[r] = dot_q8_0_f32(reinterpret_cast<const Q8Block *>(static_cast<const char *>(w->data) + r * w->nb[1]), x,
+                            n_blocks);
+    }
+}
+
+// W @ x for a per-step vector x: Q8_0 weights via q8_0_matvec, anything
+// else (resident fp32) via ggml_mul_mat.
+ggml_tensor * matvec(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x) {
+    if (w->type != GGML_TYPE_Q8_0) {
+        return ggml_mul_mat(ctx, w, x);
+    }
+    ggml_tensor * args[] = { w, x };
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], 1, 1, 1, args, 2, q8_0_matvec, GGML_N_TASKS_MAX, nullptr);
+}
 
 // Per-call joint compute graph (the mutable half of the joint network):
 //   pred_proj = pred_w @ pred_in + pred_b      [joint_h]
@@ -358,7 +446,7 @@ bool build_joint_graph(JointGraph & g, const HostJoint & j, ggml_backend_t backe
     ggml_set_input(g.enc_in);
 
     // pred_proj = pred_w @ pred_in + pred_b   [joint_h]
-    ggml_tensor * pred_proj = ggml_add(g.ctx, ggml_mul_mat(g.ctx, j.g_pred_w, g.pred_in), j.g_pred_b);
+    ggml_tensor * pred_proj = ggml_add(g.ctx, matvec(g.ctx, j.g_pred_w, g.pred_in), j.g_pred_b);
     // summed = enc_proj + pred_proj           [joint_h]
     ggml_tensor * summed    = ggml_add(g.ctx, g.enc_in, pred_proj);
     // activation — loader allow-list guarantees exactly one of relu/sigmoid/tanh.
@@ -371,7 +459,7 @@ bool build_joint_graph(JointGraph & g, const HostJoint & j, ggml_backend_t backe
         activated = ggml_tanh(g.ctx, summed);
     }
     // logits = out_w @ activated + out_b      [joint_n]
-    ggml_tensor * mm = ggml_mul_mat(g.ctx, j.gw_w, activated);
+    ggml_tensor * mm = matvec(g.ctx, j.gw_w, activated);
     g.logits         = ggml_add(g.ctx, mm, j.gw_b);
     ggml_set_output(g.logits);
 
@@ -550,7 +638,7 @@ bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
     for (int l = 0; l < L; ++l) {
         const auto &  lh = p.lstm[static_cast<size_t>(l)];
         ggml_tensor * gates =
-            ggml_add(g.ctx, ggml_add(g.ctx, ggml_mul_mat(g.ctx, lh.g_Wx, in), ggml_mul_mat(g.ctx, lh.g_Wh, g.ph[l])),
+            ggml_add(g.ctx, ggml_add(g.ctx, matvec(g.ctx, lh.g_Wx, in), matvec(g.ctx, lh.g_Wh, g.ph[l])),
                      lh.g_b);  // [4H]
         auto part = [&](int k) {
             return ggml_view_1d(g.ctx, gates, H,
@@ -674,50 +762,38 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
     out.predictor.pred_hidden = hp.pred_hidden;
     out.predictor.pred_vocab  = hp.pred_vocab;
 
-    if (!read_tensor_to_f32(w.predictor.embed_w, out.predictor.embed_w)) {
-        return TRANSCRIBE_ERR_GGUF;
-    }
-    // Sanity-check the flattened size against the catalog shape.
+    // The embedding stays in the model's type; the decoder dequantizes
+    // one row per predictor step.
     {
-        const size_t expected = static_cast<size_t>(hp.pred_vocab) * static_cast<size_t>(hp.pred_hidden);
-        if (out.predictor.embed_w.size() != expected) {
-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
-                    "parakeet decoder: pred.embed.weight size %zu "
-                    "!= pred_vocab*pred_hidden %zu",
-                    out.predictor.embed_w.size(), expected);
+        const ggml_tensor * e = w.predictor.embed_w;
+        if (e == nullptr || e->ne[0] != hp.pred_hidden || ggml_nrows(e) != hp.pred_vocab ||
+            (e->type != GGML_TYPE_F32 && ggml_get_type_traits(e->type)->to_float == nullptr)) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: pred.embed.weight is not [pred_vocab=%d, %d]",
+                    hp.pred_vocab, hp.pred_hidden);
             return TRANSCRIBE_ERR_GGUF;
         }
+        out.predictor.embed_type      = e->type;
+        out.predictor.embed_row_bytes = e->nb[1];
+        out.predictor.embed_w.resize(ggml_nbytes(e));
+        ggml_backend_tensor_get(e, out.predictor.embed_w.data(), 0, out.predictor.embed_w.size());
     }
 
     out.predictor.lstm.assign(hp.pred_n_layers, HostLstmLayer{});
+    if (static_cast<int>(w.predictor.lstm.size()) != hp.pred_n_layers) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
     for (int i = 0; i < hp.pred_n_layers; ++i) {
         const auto & lw = w.predictor.lstm[i];
-        auto &       lh = out.predictor.lstm[i];
-        if (!read_tensor_to_f32(lw.Wx, lh.Wx)) {
-            return TRANSCRIBE_ERR_GGUF;
-        }
-        if (!read_tensor_to_f32(lw.Wh, lh.Wh)) {
-            return TRANSCRIBE_ERR_GGUF;
-        }
-        if (!read_tensor_to_f32(lw.b, lh.b)) {
-            return TRANSCRIBE_ERR_GGUF;
-        }
-
-        const size_t gates    = static_cast<size_t>(4 * hp.pred_hidden);
-        const size_t mat_size = gates * static_cast<size_t>(hp.pred_hidden);
-        if (lh.Wx.size() != mat_size || lh.Wh.size() != mat_size) {
-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: pred.lstm.%d Wx/Wh wrong size", i);
-            return TRANSCRIBE_ERR_GGUF;
-        }
-        if (lh.b.size() != gates) {
-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: pred.lstm.%d bias wrong size", i);
+        if (lw.Wx == nullptr || lw.Wh == nullptr || lw.b == nullptr) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: pred.lstm.%d tensors missing", i);
             return TRANSCRIBE_ERR_GGUF;
         }
     }
 
-    // Make the predictor LSTM weights resident. Fatal: a failure means
-    // the model cannot decode — fail fast at load.
-    if (!build_pred_weights(out.predictor)) {
+    // Make the predictor LSTM weights resident (copy_resident checks the
+    // sizes). Fatal: a failure means the model cannot decode — fail fast
+    // at load.
+    if (!build_pred_weights(out.predictor, w.predictor)) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: predictor ggml weight build failed");
         return TRANSCRIBE_ERR_BACKEND;
     }
@@ -729,28 +805,11 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
     out.joint.joint_n     = hp.joint_n_classes();
     out.joint.activation  = hp.joint_activation;
 
-    // enc/pred/out_b are mirrored to host fp32; out_w is NOT mirrored
-    // here (build_joint_weight dequantizes it from the model tensor).
-    if (!read_tensor_to_f32(w.joint.enc_w, out.joint.enc_w)) {
-        return TRANSCRIBE_ERR_GGUF;
-    }
-    if (!read_tensor_to_f32(w.joint.enc_b, out.joint.enc_b)) {
-        return TRANSCRIBE_ERR_GGUF;
-    }
-    if (!read_tensor_to_f32(w.joint.pred_w, out.joint.pred_w)) {
-        return TRANSCRIBE_ERR_GGUF;
-    }
-    if (!read_tensor_to_f32(w.joint.pred_b, out.joint.pred_b)) {
-        return TRANSCRIBE_ERR_GGUF;
-    }
-    if (!read_tensor_to_f32(w.joint.out_b, out.joint.out_b)) {
-        return TRANSCRIBE_ERR_GGUF;
-    }
-
-    // Make the joint weights resident as fp32 ggml tensors. Fatal: a
-    // failure means the model cannot decode — fail fast at load.
-    if (w.joint.out_w == nullptr) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: joint out_w missing");
+    // Make the joint weights resident. Fatal: a failure means the model
+    // cannot decode — fail fast at load.
+    if (w.joint.enc_w == nullptr || w.joint.enc_b == nullptr || w.joint.pred_w == nullptr ||
+        w.joint.pred_b == nullptr || w.joint.out_w == nullptr || w.joint.out_b == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: joint tensors missing");
         return TRANSCRIBE_ERR_GGUF;
     }
     const int ne0 = static_cast<int>(w.joint.out_w->ne[0]);
@@ -760,7 +819,7 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
                 out.joint.joint_h, out.joint.joint_n);
         return TRANSCRIBE_ERR_GGUF;
     }
-    if (!build_joint_weight(out.joint, w.joint.out_w)) {
+    if (!build_joint_weight(out.joint, w.joint)) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: joint ggml weight build failed");
         return TRANSCRIBE_ERR_BACKEND;
     }
@@ -815,8 +874,12 @@ const float * predictor_step_ggml(const HostPredictor & predictor,
     if (last_token < 0) {
         std::fill_n(scratch_x.data(), H, 0.0f);
     } else {
-        const size_t row_off = static_cast<size_t>(last_token) * static_cast<size_t>(H);
-        std::memcpy(scratch_x.data(), predictor.embed_w.data() + row_off, static_cast<size_t>(H) * sizeof(float));
+        const uint8_t * row = predictor.embed_w.data() + static_cast<size_t>(last_token) * predictor.embed_row_bytes;
+        if (predictor.embed_type == GGML_TYPE_F32) {
+            std::memcpy(scratch_x.data(), row, static_cast<size_t>(H) * sizeof(float));
+        } else {
+            ggml_get_type_traits(predictor.embed_type)->to_float(row, scratch_x.data(), H);
+        }
     }
 
     const size_t hb = static_cast<size_t>(H) * sizeof(float);

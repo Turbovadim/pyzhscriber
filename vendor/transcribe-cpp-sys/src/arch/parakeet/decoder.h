@@ -13,14 +13,13 @@
 // CPU backend always exists (the decoder runs on host even with the
 // model on a GPU), so a graph build failure is a hard decode error.
 //
-// All weights are fp32: the LSTM and joint matmuls are n=1 GEMV per step
-// where quantization buys no usable bandwidth and only adds drift. Any
-// joint quantization is a model/quant-level concern.
-//
-// Memory cost: host + resident-ggml mirror of predictor + joint weights
-// (~35 MB v2, ~73 MB v3) vs the ~2.4 GB encoder. Built once in
-// build_host_decoder_weights via ggml_backend_tensor_get (universal
-// across host buffers, Metal unified memory, discrete GPUs).
+// The per-step LSTM and joint GEMVs are bandwidth bound. Q8_0 weights
+// stay Q8_0 and multiply the fp32 activations directly (no activation
+// quantization); other weight types are dequantized to fp32 at load.
+// The embedding table keeps the model's type and is dequantized a row
+// at a time. Built once in build_host_decoder_weights via
+// ggml_backend_tensor_get (universal across host buffers, Metal unified
+// memory, discrete GPUs).
 //
 // Internal to src/arch/parakeet/; the public C ABI only sees
 // ParakeetSession::result populated by Parakeet::run.
@@ -58,15 +57,10 @@ struct ParakeetHParams;
 // W_ih + W_hh bias pre-summed at conversion time.
 
 struct HostLstmLayer {
-    // Host fp32 mirrors — LOAD-TIME SCRATCH ONLY: filled at load,
-    // uploaded into the resident ggml tensors below, then freed.
-    std::vector<float> Wx;  // [4*pred_hidden, pred_hidden] (freed after load)
-    std::vector<float> Wh;  // [4*pred_hidden, pred_hidden] (freed after load)
-    std::vector<float> b;   // [4*pred_hidden]              (freed after load)
-
-    // Resident fp32 ggml mirrors consumed by the predictor graph.
-    // Row-major [4*H, H] host bytes map to ggml ne [H, 4*H] (the mul_mat
-    // operand); bias is [4*H]. Borrowed into lstm_w_ctx, freed by dtor.
+    // Resident ggml copies consumed by the predictor graph (Q8_0 when the
+    // model ships Q8_0, else fp32). Row-major [4*H, H] host bytes map to
+    // ggml ne [H, 4*H] (the mul_mat operand); bias is fp32 [4*H].
+    // Borrowed into lstm_w_ctx, freed by dtor.
     ggml_tensor * g_Wx = nullptr;
     ggml_tensor * g_Wh = nullptr;
     ggml_tensor * g_b  = nullptr;
@@ -75,14 +69,14 @@ struct HostLstmLayer {
 struct HostPredictor {
     int                        pred_hidden = 0;
     int                        pred_vocab  = 0;  // includes the +1 start row
-    std::vector<float>         embed_w;          // [pred_vocab, pred_hidden]
+    std::vector<uint8_t>       embed_w;          // [pred_vocab, pred_hidden] rows in embed_type
+    ggml_type                  embed_type      = GGML_TYPE_F32;
+    size_t                     embed_row_bytes = 0;
     std::vector<HostLstmLayer> lstm;             // pred_n_layers entries
 
     // --- resident ggml LSTM weights (immutable, model-owned) ---
-    // fp32 mirror of the per-layer Wx/Wh/b, made resident once at load so
-    // the per-decode PredGraph reads them without re-uploading. fp32: the
-    // per-step LSTM matmuls are n=1 GEMV (tinyBLAS skips n<2), so fp32 is
-    // closest to the host reference at no speed cost. Owned here, freed by
+    // Per-layer Wx/Wh/b, made resident once at load so the per-decode
+    // PredGraph reads them without re-uploading. Owned here, freed by
     // dtor. On build failure lstm_ready stays false (hard decode error).
     ggml_context *        lstm_w_ctx     = nullptr;
     ggml_backend_t        lstm_w_backend = nullptr;  // alloc-only; never compute'd
@@ -104,19 +98,11 @@ struct HostJoint {
     int         joint_n     = 0;  // total output classes (vocab+blank+durations)
     std::string activation;       // "relu" / "sigmoid" / "tanh"
 
-    // Host fp32 weight mirrors — LOAD-TIME SCRATCH ONLY: filled at load,
-    // uploaded into the resident ggml tensors below, then freed. (out_w is
-    // not mirrored — gw_w is built straight from the model tensor.)
-    std::vector<float> enc_w;   // [joint_h, d_enc]       (freed after load)
-    std::vector<float> enc_b;   // [joint_h]              (freed after load)
-    std::vector<float> pred_w;  // [joint_h, pred_hidden] (freed after load)
-    std::vector<float> pred_b;  // [joint_h]              (freed after load)
-    std::vector<float> out_b;   // [joint_n]              (freed after load)
-
     // --- resident ggml weights (immutable, model-owned) ---
-    // The whole joint runs as one ggml graph (build_joint_graph), so
-    // every weight is resident fp32: enc projection (g_enc_w/g_enc_b),
-    // pred projection (g_pred_w/g_pred_b), out projection (gw_w/gw_b).
+    // The whole joint runs as one ggml graph (build_joint_graph): enc
+    // projection (g_enc_w/g_enc_b, fp32 GEMM over all frames), pred
+    // projection (g_pred_w/g_pred_b) and out projection (gw_w/gw_b); the
+    // per-step pred/out weights stay Q8_0 when the model ships Q8_0.
     // Built once at load, only read after — safe to share across every
     // context; the mutable per-decode state lives in a stack-local
     // JointGraph (reentrant). Owned here, freed by dtor.
@@ -125,9 +111,9 @@ struct HostJoint {
     ggml_backend_buffer_t w_buf     = nullptr;
     ggml_tensor *         g_enc_w   = nullptr;  // [d_enc, joint_h] fp32 weight
     ggml_tensor *         g_enc_b   = nullptr;  // [joint_h] fp32 bias
-    ggml_tensor *         g_pred_w  = nullptr;  // [pred_hidden, joint_h] fp32 weight
+    ggml_tensor *         g_pred_w  = nullptr;  // [pred_hidden, joint_h] Q8_0 or fp32 weight
     ggml_tensor *         g_pred_b  = nullptr;  // [joint_h] fp32 bias
-    ggml_tensor *         gw_w      = nullptr;  // [joint_h, joint_n] fp32 weight
+    ggml_tensor *         gw_w      = nullptr;  // [joint_h, joint_n] Q8_0 or fp32 weight
     ggml_tensor *         gw_b      = nullptr;  // [joint_n] fp32 bias
     bool                  w_ready   = false;
 
