@@ -309,6 +309,17 @@ ggml_tensor * apply_spk_kernel_injection(ggml_context *          ctx,
     return x;
 }
 
+// Dictation-length utterances give the encoder matmuls a few dozen src1
+// rows. Let Metal keep its few-row kernel there; other backends ignore it.
+void hint_few_row_matmuls(ggml_cgraph * graph) {
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        ggml_tensor * node = ggml_graph_node(graph, i);
+        if (node->op == GGML_OP_MUL_MAT && node->op_params[1] == GGML_HINT_NONE) {
+            ggml_mul_mat_set_hint(node, GGML_HINT_SRC1_FEW_ROWS);
+        }
+    }
+}
+
 }  // namespace
 
 EncoderBuild build_encoder_graph(ggml_context *                     ctx,
@@ -744,6 +755,7 @@ EncoderBuild build_encoder_graph(ggml_context *                     ctx,
     if (hp.has_prompt && eb.dumps.final_out != nullptr) {
         ggml_build_forward_expand(eb.graph, eb.dumps.final_out);
     }
+    hint_few_row_matmuls(eb.graph);
 
     return eb;
 }

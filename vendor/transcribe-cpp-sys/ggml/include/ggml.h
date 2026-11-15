@@ -454,6 +454,8 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        // src1 often has a few dozen rows; Metal may keep its few-row kernel up to 48 rows
+        GGML_HINT_SRC1_FEW_ROWS    = 2,
     };
 
     // model file types

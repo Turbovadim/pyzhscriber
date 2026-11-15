@@ -48,8 +48,10 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     return has_simdgroup_mm && ne00 >= 64 && ne21 >= 32;
 }
 
-// the most src1 rows of the few-row MMA kernels
-static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = 16;
+// the most src1 rows of the few-row MMA kernels, and with GGML_HINT_SRC1_FEW_ROWS. above 16 rows the
+// kernel rereads src0 for each 16-row tile; on an M5 Pro that still beats mul_mm up to 48 rows
+static constexpr int64_t GGML_METAL_MMA_ROWS_MAX      = 16;
+static constexpr int64_t GGML_METAL_MMA_HINT_ROWS_MAX = 48;
 
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
@@ -122,8 +124,10 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     // the batch shape goes into int16 function constants
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
 
+    const int64_t rows_max = ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC1_FEW_ROWS ? GGML_METAL_MMA_HINT_ROWS_MAX : GGML_METAL_MMA_ROWS_MAX;
+
     return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok &&
-        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= rows_max &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
 }
