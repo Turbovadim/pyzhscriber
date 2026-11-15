@@ -148,7 +148,9 @@ struct ggml_mem_range {
 };
 
 struct ggml_mem_ranges {
-    std::vector<ggml_mem_range> ranges;
+    // kept apart because a source range can only conflict with destination ranges
+    std::vector<ggml_mem_range> srcs;
+    std::vector<ggml_mem_range> dsts;
 
     int debug = 0;
 };
@@ -156,7 +158,8 @@ struct ggml_mem_ranges {
 ggml_mem_ranges_t ggml_mem_ranges_init(int debug) {
     auto * res = new ggml_mem_ranges;
 
-    res->ranges.reserve(256);
+    res->srcs.reserve(256);
+    res->dsts.reserve(128);
     res->debug = debug;
 
     return res;
@@ -167,11 +170,12 @@ void ggml_mem_ranges_free(ggml_mem_ranges_t mrs) {
 }
 
 void ggml_mem_ranges_reset(ggml_mem_ranges_t mrs) {
-    mrs->ranges.clear();
+    mrs->srcs.clear();
+    mrs->dsts.clear();
 }
 
 static bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
-    mrs->ranges.push_back(mr);
+    (mr.pt == MEM_RANGE_TYPE_SRC ? mrs->srcs : mrs->dsts).push_back(mr);
 
     return true;
 }
@@ -252,22 +256,15 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
     return ggml_mem_ranges_add_dst(mrs, tensor);
 }
 
-static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
-    for (size_t i = 0; i < mrs->ranges.size(); i++) {
-        const auto & cmp = mrs->ranges[i];
-
+static bool ggml_mem_ranges_check(const std::vector<ggml_mem_range> & ranges, int debug, ggml_mem_range mr) {
+    for (const auto & cmp : ranges) {
         // two memory ranges cannot intersect if they are in different buffers
         if (mr.pb != cmp.pb) {
             continue;
         }
 
-        // intersecting source ranges are allowed
-        if (mr.pt == MEM_RANGE_TYPE_SRC && cmp.pt == MEM_RANGE_TYPE_SRC) {
-            continue;
-        }
-
         if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
-            if (mrs->debug > 2) {
+            if (debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,
                         mr.pt == MEM_RANGE_TYPE_SRC ? "src" : "dst",
@@ -281,6 +278,12 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
     }
 
     return true;
+}
+
+// intersecting source ranges are allowed, so a source only needs checking against destinations
+static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
+    return ggml_mem_ranges_check(mrs->dsts, mrs->debug, mr) &&
+           (mr.pt == MEM_RANGE_TYPE_SRC || ggml_mem_ranges_check(mrs->srcs, mrs->debug, mr));
 }
 
 static bool ggml_mem_ranges_check_src(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
@@ -320,6 +323,10 @@ struct node_info {
 
     std::vector<ggml_tensor *> fused;
 
+    // memory ranges of the external sources and of all outputs, computed once for the reorder
+    std::vector<ggml_mem_range> src_ranges;
+    std::vector<ggml_mem_range> dst_ranges;
+
     ggml_op op() const {
         return node->op;
     }
@@ -352,71 +359,27 @@ struct node_info {
 static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes) {
     // helper to add node src and dst ranges
     const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
-        // only external sources matter: sources produced by the fused group are internal
-        for (int i = 0; i < GGML_MAX_SRC; i++) {
-            const ggml_tensor * src = node.node->src[i];
-            if (src && !node.is_output(src)) {
-                if (!ggml_mem_ranges_add_src(mrs, src)) {
-                    return false;
-                }
-            }
+        for (const auto & mr : node.src_ranges) {
+            ggml_mem_ranges_add(mrs, mr);
         }
-
-        for (const auto * fused : node.fused) {
-            for (int i = 0; i < GGML_MAX_SRC; i++) {
-                const ggml_tensor * src = fused->src[i];
-                if (src && !node.is_output(src)) {
-                    if (!ggml_mem_ranges_add_src(mrs, src)) {
-                        return false;
-                    }
-                }
-            }
+        for (const auto & mr : node.dst_ranges) {
+            ggml_mem_ranges_add(mrs, mr);
         }
-
-        // all fused tensors are produced by the fused kernel
-        if (!ggml_mem_ranges_add_dst(mrs, node.node)) {
-            return false;
-        }
-        for (const auto * fused : node.fused) {
-            if (!ggml_mem_ranges_add_dst(mrs, fused)) {
-                return false;
-            }
-        }
-
         return true;
     };
 
     // helper to check if a node can run concurrently with the existing set of nodes
     const auto & h_check = [](ggml_mem_ranges_t mrs, const node_info & node) {
-        for (int i = 0; i < GGML_MAX_SRC; i++) {
-            const ggml_tensor * src = node.node->src[i];
-            if (src && !node.is_output(src)) {
-                if (!ggml_mem_ranges_check_src(mrs, src)) {
-                    return false;
-                }
-            }
-        }
-
-        for (const auto * fused : node.fused) {
-            for (int i = 0; i < GGML_MAX_SRC; i++) {
-                const ggml_tensor * src = fused->src[i];
-                if (src && !node.is_output(src)) {
-                    if (!ggml_mem_ranges_check_src(mrs, src)) {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        if (!ggml_mem_ranges_check_dst(mrs, node.node)) {
-            return false;
-        }
-        for (const auto * fused : node.fused) {
-            if (!ggml_mem_ranges_check_dst(mrs, fused)) {
+        for (const auto & mr : node.src_ranges) {
+            if (!ggml_mem_ranges_check(mrs, mr)) {
                 return false;
             }
         }
-
+        for (const auto & mr : node.dst_ranges) {
+            if (!ggml_mem_ranges_check(mrs, mr)) {
+                return false;
+            }
+        }
         return true;
     };
 
@@ -564,6 +527,21 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
 
             // the .dst() becomes the last fused tensor
             node.add_fused(gf->nodes[i]);
+        }
+
+        // only external sources matter: sources produced by the fused group are internal
+        const auto add_ranges = [&node](const ggml_tensor * t) {
+            for (int k = 0; k < GGML_MAX_SRC; k++) {
+                const ggml_tensor * src = t->src[k];
+                if (src && !node.is_output(src)) {
+                    node.src_ranges.push_back(ggml_mem_range_from_tensor_src(src));
+                }
+            }
+            node.dst_ranges.push_back(ggml_mem_range_from_tensor_dst(t));
+        };
+        add_ranges(node.node);
+        for (const auto * fused : node.fused) {
+            add_ranges(fused);
         }
 
         nodes.push_back(std::move(node));
