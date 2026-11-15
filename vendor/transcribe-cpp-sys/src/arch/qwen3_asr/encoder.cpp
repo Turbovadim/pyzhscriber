@@ -215,9 +215,27 @@ ggml_tensor * build_enc_block(ggml_context *          ctx,
     // ----- Self-attention sub-layer -----
     ggml_tensor * x_norm = layer_norm(ctx, x, w.norm_attn_w, w.norm_attn_b);
 
-    ggml_tensor * q = linear(ctx, x_norm, w.attn_q_w, w.attn_q_b);
-    ggml_tensor * k = linear(ctx, x_norm, w.attn_k_w, w.attn_k_b);
-    ggml_tensor * v = linear(ctx, x_norm, w.attn_v_w, w.attn_v_b);
+    ggml_tensor * q;
+    ggml_tensor * k;
+    ggml_tensor * v;
+    if (w.attn_qkv_w != nullptr) {
+        // One batched mul_mat over the q/k/v stack: each batch runs the same
+        // kernel arithmetic as its own linear, in one dispatch instead of three.
+        ggml_tensor * x_rows = ggml_reshape_3d(ctx, x_norm, d_model, T * B, 1);
+        ggml_tensor * qkv =
+            linear(ctx, ggml_repeat_4d(ctx, x_rows, d_model, T * B, 3, 1), w.attn_qkv_w, w.attn_qkv_b);
+        auto part = [&](int i) {
+            ggml_tensor * p = ggml_view_2d(ctx, qkv, d_model, T * B, qkv->nb[1], static_cast<size_t>(i) * qkv->nb[2]);
+            return ggml_reshape_3d(ctx, p, d_model, T, B);
+        };
+        q = part(0);
+        k = part(1);
+        v = part(2);
+    } else {
+        q = linear(ctx, x_norm, w.attn_q_w, w.attn_q_b);
+        k = linear(ctx, x_norm, w.attn_k_w, w.attn_k_b);
+        v = linear(ctx, x_norm, w.attn_v_w, w.attn_v_b);
+    }
 
     // Split heads: [d_model, T, B] -> [head_dim, n_heads, T, B].
     q = ggml_reshape_4d(ctx, q, head_dim, n_heads, T, B);

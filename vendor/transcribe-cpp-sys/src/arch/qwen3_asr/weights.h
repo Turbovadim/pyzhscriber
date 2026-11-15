@@ -150,6 +150,10 @@ struct QwenAsrEncBlock {
     ggml_tensor * fc1_b       = nullptr;
     ggml_tensor * fc2_w       = nullptr;  // [d_model, ffn_dim]
     ggml_tensor * fc2_b       = nullptr;
+    // q/k/v (and their biases) viewed as one [d_model, d_model, 3] stack, set
+    // at load when the file spaces them evenly; null keeps three linears.
+    ggml_tensor * attn_qkv_w  = nullptr;
+    ggml_tensor * attn_qkv_b  = nullptr;  // [d_model, 1, 3]
 };
 
 // Post-encoder head: LayerNorm + proj1 (GELU) + proj2 → output_dim.

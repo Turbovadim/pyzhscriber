@@ -57,6 +57,7 @@ QwenAsrModel::~QwenAsrModel() {
     weight_storage.reset();
     packed_gate_up.free();
     packed_qkv.free();
+    packed_enc_qkv.free();
     for (auto it = plan.scheduler_list.rbegin(); it != plan.scheduler_list.rend(); ++it) {
         safe_backend_free(*it);
     }
@@ -109,6 +110,67 @@ int64_t qwen3_max_audio_ms(const QwenAsrHParams & hp) {
     //   => ms ≈ audio_tokens * 8 * hop * 1000 / sr
     const int64_t mel_frames = static_cast<int64_t>(max_audio_tokens) * 8;
     return mel_frames * hp.fe_hop_length * 1000 / hp.fe_sample_rate;
+}
+
+// A [ne0, ne1, 3] tensor whose planes are a, b and c, over their own bytes,
+// or null unless they share type, shape and buffer and sit at one constant
+// stride (so nb[2] can describe them).
+ggml_tensor * alias_stack3(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b, ggml_tensor * c) {
+    for (ggml_tensor * t : { a, b, c }) {
+        if (t == nullptr || t->buffer == nullptr || t->buffer != a->buffer || t->view_src != nullptr ||
+            t->type != a->type || !ggml_are_same_shape(t, a) || !ggml_is_contiguous(t)) {
+            return nullptr;
+        }
+    }
+    // As for the gate+up alias: only a buffer the device holds as one view.
+    ggml_backend_buffer_type_t buft     = ggml_backend_buffer_get_type(a->buffer);
+    const size_t               max_size = ggml_backend_buft_get_max_size(buft);
+    if (max_size != 0 && ggml_backend_buffer_get_size(a->buffer) + 16384 > max_size) {
+        return nullptr;
+    }
+    const auto      base   = reinterpret_cast<uintptr_t>(a->data);
+    const uintptr_t stride = reinterpret_cast<uintptr_t>(b->data) - base;
+    if (reinterpret_cast<uintptr_t>(b->data) <= base || stride < ggml_nbytes(a) ||
+        reinterpret_cast<uintptr_t>(c->data) - reinterpret_cast<uintptr_t>(b->data) != stride) {
+        return nullptr;
+    }
+    ggml_tensor * stack = ggml_new_tensor_3d(ctx, a->type, a->ne[0], a->ne[1], 3);
+    stack->nb[2]        = stride;
+    stack->nb[3]        = 3 * stride;
+    if (ggml_backend_tensor_alloc(a->buffer, stack, a->data) != GGML_STATUS_SUCCESS) {
+        return nullptr;
+    }
+    return stack;
+}
+
+// Give each encoder block a q/k/v weight + bias stack (see QwenAsrEncBlock).
+// The converter writes q_w, q_b, k_w, k_b, v_w, v_b back to back, so the
+// three weights (and the three biases) are evenly spaced and nothing is
+// copied. TRANSCRIBE_NO_QKV_ALIAS keeps the three linears.
+transcribe_status alias_encoder_qkv(QwenAsrModel & m) {
+    if (transcribe::env::flag("TRANSCRIBE_NO_QKV_ALIAS") || m.weights.enc_blocks.empty()) {
+        return TRANSCRIBE_OK;
+    }
+    ggml_init_params ip{};
+    ip.mem_size            = 2 * m.weights.enc_blocks.size() * ggml_tensor_overhead() + 1024;
+    ip.no_alloc            = true;
+    m.packed_enc_qkv.ctx = ggml_init(ip);
+    if (m.packed_enc_qkv.ctx == nullptr) {
+        return TRANSCRIBE_ERR_OOM;
+    }
+    size_t n_aliased = 0;
+    for (auto & b : m.weights.enc_blocks) {
+        ggml_tensor * w    = alias_stack3(m.packed_enc_qkv.ctx, b.attn_q_w, b.attn_k_w, b.attn_v_w);
+        ggml_tensor * bias = alias_stack3(m.packed_enc_qkv.ctx, b.attn_q_b, b.attn_k_b, b.attn_v_b);
+        if (w != nullptr && bias != nullptr) {
+            b.attn_qkv_w = w;
+            b.attn_qkv_b = bias;  // [d_model, 1, 3]: a 1-D bias has ne1 == 1
+            ++n_aliased;
+        }
+    }
+    log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "qwen3_asr: encoder q+k+v stacked for %zu/%zu blocks", n_aliased,
+            m.weights.enc_blocks.size());
+    return TRANSCRIBE_OK;
 }
 
 // Forward declarations for helpers defined further down in this file.
@@ -282,6 +344,9 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
             st != TRANSCRIBE_OK) {
             return st;
         }
+    }
+    if (const transcribe_status st = alias_encoder_qkv(*m); st != TRANSCRIBE_OK) {
+        return st;
     }
 
     m->t_load_us = ggml_time_us() - t_load_start;
