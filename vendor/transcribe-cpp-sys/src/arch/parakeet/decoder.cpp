@@ -112,11 +112,11 @@ bool read_tensor_to_f32(const ggml_tensor * t, std::vector<float> & out) {
     return true;
 }
 
-// Per-step matvec weights stay Q8_0 when the model ships them that way
-// (see q8_0_matvec); every other type is dequantized to fp32 for ggml's
-// mul_mat.
-ggml_type matvec_type(const ggml_tensor * src) {
-    return src->type == GGML_TYPE_Q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
+// The two weights of each fused per-step op (LSTM Wx/Wh, joint pred/out)
+// stay Q8_0 when the model ships both as Q8_0 (see dot_q8_0_f32);
+// otherwise both are dequantized to fp32 for ggml's mul_mat.
+ggml_type step_weight_type(const ggml_tensor * a, const ggml_tensor * b) {
+    return a->type == GGML_TYPE_Q8_0 && b->type == GGML_TYPE_Q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
 }
 
 // Fill a resident tensor from a model tensor: raw bytes when the types
@@ -190,9 +190,10 @@ bool build_joint_weight(HostJoint & j, const ParakeetJoint & src) {
 
     j.g_enc_w  = ggml_new_tensor_2d(j.w_ctx, GGML_TYPE_F32, j.d_enc, joint_h);
     j.g_enc_b  = ggml_new_tensor_1d(j.w_ctx, GGML_TYPE_F32, joint_h);
-    j.g_pred_w = ggml_new_tensor_2d(j.w_ctx, matvec_type(src.pred_w), j.pred_hidden, joint_h);
+    const ggml_type step_type = step_weight_type(src.pred_w, src.out_w);
+    j.g_pred_w = ggml_new_tensor_2d(j.w_ctx, step_type, j.pred_hidden, joint_h);
     j.g_pred_b = ggml_new_tensor_1d(j.w_ctx, GGML_TYPE_F32, joint_h);
-    j.gw_w     = ggml_new_tensor_2d(j.w_ctx, matvec_type(src.out_w), joint_h, joint_n);
+    j.gw_w     = ggml_new_tensor_2d(j.w_ctx, step_type, joint_h, joint_n);
     j.gw_b     = ggml_new_tensor_1d(j.w_ctx, GGML_TYPE_F32, joint_n);
 
     j.w_buf = ggml_backend_alloc_ctx_tensors(j.w_ctx, j.w_backend);
@@ -263,8 +264,9 @@ bool build_pred_weights(HostPredictor & p, const ParakeetPredictor & src) {
 
     for (int l = 0; l < L; ++l) {
         auto & lh = p.lstm[l];
-        lh.g_Wx   = ggml_new_tensor_2d(p.lstm_w_ctx, matvec_type(src.lstm[l].Wx), H, four_H);
-        lh.g_Wh   = ggml_new_tensor_2d(p.lstm_w_ctx, matvec_type(src.lstm[l].Wh), H, four_H);
+        const ggml_type step_type = step_weight_type(src.lstm[l].Wx, src.lstm[l].Wh);
+        lh.g_Wx   = ggml_new_tensor_2d(p.lstm_w_ctx, step_type, H, four_H);
+        lh.g_Wh   = ggml_new_tensor_2d(p.lstm_w_ctx, step_type, H, four_H);
         lh.g_b    = ggml_new_tensor_1d(p.lstm_w_ctx, GGML_TYPE_F32, four_H);
     }
 
@@ -338,29 +340,101 @@ float dot_q8_0_f32(const Q8Block * w, const float * x, int n_blocks) {
 #endif
 }
 
-// GGML_OP_CUSTOM body: dst[r] = W[r] . x, rows split across the pool.
-void q8_0_matvec(ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
-    const ggml_tensor * w        = dst->src[0];
-    const float *       x        = static_cast<const float *>(dst->src[1]->data);
-    float *             y        = static_cast<float *>(dst->data);
-    const int64_t       rows     = w->ne[1];
-    const int           n_blocks = static_cast<int>(w->ne[0] / 32);
-    const int64_t       per      = (rows + nth - 1) / nth;
-    const int64_t       r_end    = std::min(rows, (ith + 1) * per);
-    for (int64_t r = ith * per; r < r_end; ++r) {
-        y[r] = dot_q8_0_f32(reinterpret_cast<const Q8Block *>(static_cast<const char *>(w->data) + r * w->nb[1]), x,
-                            n_blocks);
+const Q8Block * q8_row(const ggml_tensor * w, int64_t r) {
+    return reinterpret_cast<const Q8Block *>(static_cast<const char *>(w->data) + r * w->nb[1]);
+}
+
+// This thread's share [r0, r1) of n rows.
+void thread_rows(int64_t n, int ith, int nth, int64_t & r0, int64_t & r1) {
+    const int64_t per = (n + nth - 1) / nth;
+    r0                = std::min(n, ith * per);
+    r1                = std::min(n, r0 + per);
+}
+
+// ggml-cpu's activation definitions, so the fused ops below reproduce
+// the unfused graph bit for bit. Products stay in separate statements so
+// the compiler cannot contract them into FMAs.
+float sigmoid_ref(float x) {
+    return 1.f / (1.f + expf(-x));
+}
+
+enum JointActivation : intptr_t { kRelu, kSigmoid, kTanh };
+
+float activate(float x, intptr_t act) {
+    switch (act) {
+        case kRelu:
+            return (x > 0.f) ? x : 0.f;
+        case kSigmoid:
+            return sigmoid_ref(x);
+        default:
+            return tanhf(x);
     }
 }
 
-// W @ x for a per-step vector x: Q8_0 weights via q8_0_matvec, anything
-// else (resident fp32) via ggml_mul_mat.
-ggml_tensor * matvec(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x) {
-    if (w->type != GGML_TYPE_Q8_0) {
-        return ggml_mul_mat(ctx, w, x);
+// One LSTM layer step for Q8_0 Wx/Wh, split by hidden unit so no barrier
+// is needed between the gate matvecs and the cell update.
+// src: Wx, x, Wh, h_prev, b, c_prev. dst: [2H] = (h', c').
+void lstm_layer_q8_0(ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
+    const ggml_tensor * Wx       = dst->src[0];
+    const ggml_tensor * Wh       = dst->src[2];
+    const float *       x        = static_cast<const float *>(dst->src[1]->data);
+    const float *       h        = static_cast<const float *>(dst->src[3]->data);
+    const float *       b        = static_cast<const float *>(dst->src[4]->data);
+    const float *       c        = static_cast<const float *>(dst->src[5]->data);
+    float *             out      = static_cast<float *>(dst->data);
+    const int64_t       H        = dst->ne[0] / 2;
+    const int           n_blocks = static_cast<int>(Wx->ne[0] / 32);
+    int64_t             k0, k1;
+    thread_rows(H, ith, nth, k0, k1);
+    for (int64_t k = k0; k < k1; ++k) {
+        float gate[4];
+        for (int q = 0; q < 4; ++q) {
+            const int64_t r  = q * H + k;
+            const float   dx = dot_q8_0_f32(q8_row(Wx, r), x, n_blocks);
+            const float   dh = dot_q8_0_f32(q8_row(Wh, r), h, n_blocks);
+            gate[q]          = (dx + dh) + b[r];
+        }
+        const float i_  = sigmoid_ref(gate[0]);
+        const float f_  = sigmoid_ref(gate[1]);
+        const float g_  = tanhf(gate[2]);
+        const float o_  = sigmoid_ref(gate[3]);
+        const float fc  = f_ * c[k];
+        const float ig  = i_ * g_;
+        const float c_n = fc + ig;
+        const float t_n = tanhf(c_n);
+        out[k]          = o_ * t_n;
+        out[H + k]      = c_n;
     }
-    ggml_tensor * args[] = { w, x };
-    return ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], 1, 1, 1, args, 2, q8_0_matvec, GGML_N_TASKS_MAX, nullptr);
+}
+
+// Joint hidden layer for Q8_0 pred_w: act(enc + (W x + b)).
+// src: W, x, b, enc; userdata: JointActivation.
+void joint_hidden_q8_0(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const ggml_tensor * W   = dst->src[0];
+    const float *       x   = static_cast<const float *>(dst->src[1]->data);
+    const float *       b   = static_cast<const float *>(dst->src[2]->data);
+    const float *       enc = static_cast<const float *>(dst->src[3]->data);
+    float *             out = static_cast<float *>(dst->data);
+    const intptr_t      act = reinterpret_cast<intptr_t>(userdata);
+    int64_t             r0, r1;
+    thread_rows(dst->ne[0], ith, nth, r0, r1);
+    for (int64_t r = r0; r < r1; ++r) {
+        const float proj = dot_q8_0_f32(q8_row(W, r), x, static_cast<int>(W->ne[0] / 32)) + b[r];
+        out[r]           = activate(enc[r] + proj, act);
+    }
+}
+
+// W x + b for Q8_0 W. src: W, x, b.
+void affine_q8_0(ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
+    const ggml_tensor * W   = dst->src[0];
+    const float *       x   = static_cast<const float *>(dst->src[1]->data);
+    const float *       b   = static_cast<const float *>(dst->src[2]->data);
+    float *             out = static_cast<float *>(dst->data);
+    int64_t             r0, r1;
+    thread_rows(dst->ne[0], ith, nth, r0, r1);
+    for (int64_t r = r0; r < r1; ++r) {
+        out[r] = dot_q8_0_f32(q8_row(W, r), x, static_cast<int>(W->ne[0] / 32)) + b[r];
+    }
 }
 
 // Per-call joint compute graph (the mutable half of the joint network):
@@ -445,22 +519,29 @@ bool build_joint_graph(JointGraph & g, const HostJoint & j, ggml_backend_t backe
     g.enc_in = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, j.joint_h);
     ggml_set_input(g.enc_in);
 
-    // pred_proj = pred_w @ pred_in + pred_b   [joint_h]
-    ggml_tensor * pred_proj = ggml_add(g.ctx, matvec(g.ctx, j.g_pred_w, g.pred_in), j.g_pred_b);
-    // summed = enc_proj + pred_proj           [joint_h]
-    ggml_tensor * summed    = ggml_add(g.ctx, g.enc_in, pred_proj);
-    // activation — loader allow-list guarantees exactly one of relu/sigmoid/tanh.
-    ggml_tensor * activated;
-    if (j.activation == "relu") {
-        activated = ggml_relu(g.ctx, summed);
-    } else if (j.activation == "sigmoid") {
-        activated = ggml_sigmoid(g.ctx, summed);
-    } else {  // "tanh"
-        activated = ggml_tanh(g.ctx, summed);
+    // Loader allow-list guarantees exactly one of relu/sigmoid/tanh.
+    const JointActivation act = j.activation == "relu"    ? kRelu :
+                                j.activation == "sigmoid" ? kSigmoid :
+                                                            kTanh;
+    if (j.g_pred_w->type == GGML_TYPE_Q8_0 && j.gw_w->type == GGML_TYPE_Q8_0) {
+        // The graph below as two ops: one pool barrier per stage.
+        ggml_tensor * hidden_args[] = { j.g_pred_w, g.pred_in, j.g_pred_b, g.enc_in };
+        ggml_tensor * activated     = ggml_custom_4d(g.ctx, GGML_TYPE_F32, j.joint_h, 1, 1, 1, hidden_args, 4,
+                                                     joint_hidden_q8_0, GGML_N_TASKS_MAX, reinterpret_cast<void *>(act));
+        ggml_tensor * out_args[]    = { j.gw_w, activated, j.gw_b };
+        g.logits =
+            ggml_custom_4d(g.ctx, GGML_TYPE_F32, j.joint_n, 1, 1, 1, out_args, 3, affine_q8_0, GGML_N_TASKS_MAX, nullptr);
+    } else {
+        // pred_proj = pred_w @ pred_in + pred_b   [joint_h]
+        ggml_tensor * pred_proj = ggml_add(g.ctx, ggml_mul_mat(g.ctx, j.g_pred_w, g.pred_in), j.g_pred_b);
+        // summed = enc_proj + pred_proj           [joint_h]
+        ggml_tensor * summed    = ggml_add(g.ctx, g.enc_in, pred_proj);
+        ggml_tensor * activated = act == kRelu    ? ggml_relu(g.ctx, summed) :
+                                  act == kSigmoid ? ggml_sigmoid(g.ctx, summed) :
+                                                    ggml_tanh(g.ctx, summed);
+        // logits = out_w @ activated + out_b      [joint_n]
+        g.logits                = ggml_add(g.ctx, ggml_mul_mat(g.ctx, j.gw_w, activated), j.gw_b);
     }
-    // logits = out_w @ activated + out_b      [joint_n]
-    ggml_tensor * mm = matvec(g.ctx, j.gw_w, activated);
-    g.logits         = ggml_add(g.ctx, mm, j.gw_b);
     ggml_set_output(g.logits);
 
     g.buf = ggml_backend_alloc_ctx_tensors(g.ctx, g.backend);
@@ -633,24 +714,33 @@ bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
     }
 
     // gates = Wx@x + Wh@h_prev + b; split [i,f,g,o]; c' = f*c + i*g; h' = o*tanh(c').
-    // Gate order [i, f, g, o] (PyTorch standard).
+    // Gate order [i, f, g, o] (PyTorch standard). Q8_0 layers run this as
+    // one lstm_layer_q8_0 op.
     ggml_tensor * in = g.x;
     for (int l = 0; l < L; ++l) {
-        const auto &  lh = p.lstm[static_cast<size_t>(l)];
-        ggml_tensor * gates =
-            ggml_add(g.ctx, ggml_add(g.ctx, matvec(g.ctx, lh.g_Wx, in), matvec(g.ctx, lh.g_Wh, g.ph[l])),
-                     lh.g_b);  // [4H]
-        auto part = [&](int k) {
-            return ggml_view_1d(g.ctx, gates, H,
-                                static_cast<size_t>(k) * static_cast<size_t>(H) * ggml_element_size(gates));
-        };
-        ggml_tensor * i_ = ggml_sigmoid(g.ctx, part(0));
-        ggml_tensor * f_ = ggml_sigmoid(g.ctx, part(1));
-        ggml_tensor * gg = ggml_tanh(g.ctx, part(2));
-        ggml_tensor * o_ = ggml_sigmoid(g.ctx, part(3));
-        g.nc[l]          = ggml_add(g.ctx, ggml_mul(g.ctx, f_, g.pc[l]), ggml_mul(g.ctx, i_, gg));
+        const auto & lh = p.lstm[static_cast<size_t>(l)];
+        if (lh.g_Wx->type == GGML_TYPE_Q8_0 && lh.g_Wh->type == GGML_TYPE_Q8_0) {
+            ggml_tensor * args[] = { lh.g_Wx, in, lh.g_Wh, g.ph[l], lh.g_b, g.pc[l] };
+            ggml_tensor * hc =
+                ggml_custom_4d(g.ctx, GGML_TYPE_F32, 2 * H, 1, 1, 1, args, 6, lstm_layer_q8_0, GGML_N_TASKS_MAX, nullptr);
+            g.nh[l] = ggml_view_1d(g.ctx, hc, H, 0);
+            g.nc[l] = ggml_view_1d(g.ctx, hc, H, static_cast<size_t>(H) * sizeof(float));
+        } else {
+            ggml_tensor * gates = ggml_add(
+                g.ctx, ggml_add(g.ctx, ggml_mul_mat(g.ctx, lh.g_Wx, in), ggml_mul_mat(g.ctx, lh.g_Wh, g.ph[l])),
+                lh.g_b);  // [4H]
+            auto part = [&](int k) {
+                return ggml_view_1d(g.ctx, gates, H,
+                                    static_cast<size_t>(k) * static_cast<size_t>(H) * ggml_element_size(gates));
+            };
+            ggml_tensor * i_ = ggml_sigmoid(g.ctx, part(0));
+            ggml_tensor * f_ = ggml_sigmoid(g.ctx, part(1));
+            ggml_tensor * gg = ggml_tanh(g.ctx, part(2));
+            ggml_tensor * o_ = ggml_sigmoid(g.ctx, part(3));
+            g.nc[l]          = ggml_add(g.ctx, ggml_mul(g.ctx, f_, g.pc[l]), ggml_mul(g.ctx, i_, gg));
+            g.nh[l]          = ggml_mul(g.ctx, o_, ggml_tanh(g.ctx, g.nc[l]));
+        }
         ggml_set_output(g.nc[l]);
-        g.nh[l] = ggml_mul(g.ctx, o_, ggml_tanh(g.ctx, g.nc[l]));
         ggml_set_output(g.nh[l]);
         in = g.nh[l];
     }
