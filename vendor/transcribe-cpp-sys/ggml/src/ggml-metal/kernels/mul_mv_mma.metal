@@ -7,6 +7,8 @@ constant short FC_mul_mv_mma_r2   [[function_constant(FC_MUL_MV_MMA + 2)]];
 constant short FC_mul_mv_mma_r3   [[function_constant(FC_MUL_MV_MMA + 3)]];
 constant int   FC_mul_mv_mma_ne00 [[function_constant(FC_MUL_MV_MMA + 4)]];
 constant bool  FC_mul_mv_mma_add  [[function_constant(FC_MUL_MV_MMA + 5)]];
+constant bool  FC_mul_mv_mma_bias [[function_constant(FC_MUL_MV_MMA + 6)]];
+constant bool  FC_mul_mv_mma_gelu [[function_constant(FC_MUL_MV_MMA + 7)]];
 
 // a lane of a few-row MMA tile: A fragment row fm, B fragment columns fn and fn + 1
 struct mul_mv_mma_tile {
@@ -63,12 +65,15 @@ inline half2 mul_mv_mma_1024_plus(ushort2 q) {
     return as_type<half2>(q | mma_f16_1024_bits);
 }
 
-// adds up the K slices of the NSG simdgroups for an 8*NT x 8*RT output tile and writes it, plus the residual in src2 if FC_mul_mv_mma_add
+// adds up the K slices of the NSG simdgroups for an 8*NT x 8*RT output tile and writes src2 + act(sum + src3): the
+// residual src2 if FC_mul_mv_mma_add, the bias row src3 if FC_mul_mv_mma_bias and GELU-erf if FC_mul_mv_mma_gelu, with the
+// float operations of the separate ADD/GELU_ERF kernels
 template<short NT, short RT>
 inline void mul_mv_mma_store(
         thread float (&acc)[RT][NT][2],
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src2,
+        device const char * src3,
         device char * dst,
         threadgroup char * shmem,
         thread const mul_mv_mma_tile & tile, ushort tiisg, ushort sgitg) {
@@ -104,7 +109,14 @@ inline void mul_mv_mma_store(
 
         if (r0 < args.ne01 && r1 < args.ne11) {
             const uint64_t i = (uint64_t) r1*args.ne0 + r0;
-            dst_f32[i] = FC_mul_mv_mma_add ? sum + res_f32[i] : sum;
+            float v = sum;
+            if (FC_mul_mv_mma_bias) {
+                v = v + ((device const float *) src3)[r0];
+            }
+            if (FC_mul_mv_mma_gelu) {
+                v = 0.5f*v*(1.0f + erf_approx<float>(SQRT_2_INV*v));
+            }
+            dst_f32[i] = FC_mul_mv_mma_add ? res_f32[i] + v : v;
         }
     }
 }
@@ -204,6 +216,7 @@ kernel void kernel_mul_mv_mma_blk(
         device const char * src1,
         device       char * dst,
         device const char * src2,
+        device const char * src3,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -298,7 +311,7 @@ kernel void kernel_mul_mv_mma_blk(
         }
     }
 
-    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+    mul_mv_mma_store<NT, RT>(acc, args, src2, src3, dst, shmem, tile, tiisg, sgitg);
 }
 
 typedef decltype(kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q4_0>) mul_mv_mma_t;
@@ -381,6 +394,7 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
         device const char * src1,
         device       char * dst,
         device const char * src2,
+        device const char * src3,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -491,7 +505,7 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
         }
     }
 
-    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+    mul_mv_mma_store<NT, RT>(acc, args, src2, src3, dst, shmem, tile, tiisg, sgitg);
 }
 
 template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<1, 1>;
@@ -510,6 +524,7 @@ kernel void kernel_mul_mv_mma_gen(
         device const char * src1,
         device       char * dst,
         device const char * src2,
+        device const char * src3,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -581,7 +596,7 @@ kernel void kernel_mul_mv_mma_gen(
         }
     }
 
-    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+    mul_mv_mma_store<NT, RT>(acc, args, src2, src3, dst, shmem, tile, tiisg, sgitg);
 }
 
 #define MUL_MV_MMA_GEN(tname, bq, nl, deq) \

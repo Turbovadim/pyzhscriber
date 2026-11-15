@@ -2455,6 +2455,40 @@ static int ggml_metal_op_try_fusion(ggml_metal_op_t ctx, int idx, ggml_metal_fus
     return n;
 }
 
+// the nodes a MUL_MM_BIAS fusion at idx folds into the mat-mul store: dst = res + act(mm + bias)
+struct ggml_metal_mul_mat_epilogue {
+    int                 n_fuse = 1;
+    const ggml_tensor * dst    = nullptr;
+    const ggml_tensor * bias   = nullptr;
+    const ggml_tensor * res    = nullptr;
+    bool                gelu   = false;
+};
+
+static ggml_metal_mul_mat_epilogue ggml_metal_op_mul_mat_epilogue(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_mul_mat_epilogue epi;
+
+    const ggml_tensor * op = ctx->node(idx);
+
+    epi.n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MM_BIAS);
+    epi.dst    = ctx->node(idx + epi.n_fuse - 1);
+
+    if (epi.n_fuse > 1) {
+        const ggml_tensor * add = ctx->node(idx + 1);
+        epi.bias = add->src[0] == op ? add->src[1] : add->src[0];
+
+        if (epi.n_fuse > 2) {
+            const ggml_tensor * last = ctx->node(idx + 2);
+            if (last->op == GGML_OP_UNARY) {
+                epi.gelu = true;
+            } else {
+                epi.res = last->src[0] == add ? last->src[1] : last->src[0];
+            }
+        }
+    }
+
+    return epi;
+}
+
 static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2467,19 +2501,27 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
 
-    // the MMA store adds the residual when the table fuses the ADD after this mat-mul
-    const int  n_fuse   = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ADD);
-    const bool fuse_add = n_fuse > 1;
+    // the MMA store adds the residual, or a bias with GELU or a residual, when the table fuses the nodes after this mat-mul
+    int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ADD);
 
-    const ggml_tensor * dst = op;
-    const ggml_tensor * res = dst;
+    const ggml_tensor * dst  = ctx->node(idx + n_fuse - 1);
+    const ggml_tensor * res  = nullptr;
+    const ggml_tensor * bias = nullptr;
+    bool                gelu = false;
 
-    if (fuse_add) {
-        dst = ctx->node(idx + n_fuse - 1);
+    if (n_fuse > 1) {
         res = dst->src[0]->op == GGML_OP_MUL_MAT ? dst->src[1] : dst->src[0];
+    } else {
+        const ggml_metal_mul_mat_epilogue epi = ggml_metal_op_mul_mat_epilogue(ctx, idx);
+
+        n_fuse = epi.n_fuse;
+        dst    = epi.dst;
+        res    = epi.res;
+        bias   = epi.bias;
+        gelu   = epi.gelu;
     }
 
-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, fuse_add);
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, res != nullptr, bias != nullptr, gelu);
 
     ggml_metal_kargs_mul_mv_ext args = {
         /*.ne00  =*/ ne00,
@@ -2507,7 +2549,8 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res  ? res  : dst), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(bias ? bias : dst), 5);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 
@@ -2731,33 +2774,18 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         //}
 
         // the tensor kernel adds a bias, then GELU or a residual, in its store when the table fuses them
-        int n_fuse = 1;
-        const ggml_tensor * dst  = op;
-        const ggml_tensor * bias = nullptr;
-        const ggml_tensor * res  = nullptr;
-        bool                gelu = false;
-
+        ggml_metal_mul_mat_epilogue epi;
+        epi.dst = op;
         if (props_dev->has_tensor) {
-            n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MM_BIAS);
+            epi = ggml_metal_op_mul_mat_epilogue(ctx, idx);
         }
 
-        if (n_fuse > 1) {
-            const ggml_tensor * add = ctx->node(idx + 1);
-            bias = add->src[0] == op ? add->src[1] : add->src[0];
+        const int           n_fuse = epi.n_fuse;
+        const ggml_tensor * dst    = epi.dst;
+        const ggml_tensor * bias   = epi.bias;
+        const ggml_tensor * res    = epi.res;
 
-            if (n_fuse > 2) {
-                const ggml_tensor * last = ctx->node(idx + 2);
-                if (last->op == GGML_OP_UNARY) {
-                    gelu = true;
-                } else {
-                    res = last->src[0] == add ? last->src[1] : last->src[0];
-                }
-            }
-
-            dst = ctx->node(idx + n_fuse - 1);
-        }
-
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, bias != nullptr, gelu, res != nullptr);
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, bias != nullptr, epi.gelu, res != nullptr);
 
         ggml_metal_kargs_mul_mm args = {
             /*.ne00 =*/ ne00,

@@ -706,9 +706,9 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
-// MUL_MAT + bias ADD (+ GELU_ERF or residual ADD): the tensor mat-mat kernel applies them in its store.
-// the mat-mul must take that path, the bias is one contiguous F32 row of the output width and the
-// residual a contiguous F32 tensor of the output shape
+// MUL_MAT + bias ADD (+ GELU_ERF or residual ADD): the few-row MMA and tensor mat-mat kernels apply them in
+// their store. the mat-mul must take one of those paths, the bias is one contiguous F32 row of the output width
+// and the residual a contiguous F32 tensor of the output shape
 static bool ggml_metal_fusion_check_mul_mm_bias(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -724,8 +724,10 @@ static bool ggml_metal_fusion_check_mul_mm_bias(
     const ggml_tensor * mm  = nodes[0];
     const ggml_tensor * add = nodes[1];
 
-    if (ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD || ggml_metal_op_mul_mat_use_mma(mm) ||
-        !ggml_metal_op_mul_mat_use_mm(mm, true) || mm->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm)) {
+    const bool mm_path = ggml_metal_op_mul_mat_use_mma(mm) || ggml_metal_op_mul_mat_use_mm(mm, true);
+
+    if (ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD || !mm_path || mm->src[1]->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(mm)) {
         return false;
     }
 
