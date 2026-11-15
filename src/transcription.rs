@@ -76,7 +76,12 @@ impl Transcriber {
                 settings.selected_model.clone()
             }
         };
-        self.ensure_loaded(&model_id).map(|_| ())
+        let fresh = self.loaded_model_id().as_deref() != Some(model_id.as_str());
+        let model = self.ensure_loaded(&model_id)?;
+        if fresh {
+            warm_up(&model);
+        }
+        Ok(())
     }
 
     pub fn transcribe(&self, audio: &[f32], settings: &AppSettings) -> Result<String> {
@@ -263,6 +268,19 @@ fn load_model(registry: &ModelRegistry, model_id: &str) -> Result<Model> {
         model.device().ok().map(|device| device.description)
     );
     Ok(model)
+}
+
+/// Preload runs while the user is still recording. One silent run after a fresh load
+/// moves Metal pipeline setup and the first GPU use of the weights off the first
+/// dictation.
+fn warm_up(model: &Model) {
+    let silence = vec![0.0; 16_000];
+    let result = model
+        .session()
+        .and_then(|mut session| session.run(&silence, &RunOptions::default()));
+    if let Err(error) = result {
+        log::warn!("model warm-up failed: {error}");
+    }
 }
 
 fn choose_allowed_language(
