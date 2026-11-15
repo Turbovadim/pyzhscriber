@@ -2196,6 +2196,12 @@ transcribe_status whisper_run(transcribe_session * session, const float * pcm, i
         // begin_index - start_of_trans_offset == len(prev_tokens)).
         const int sot_index = static_cast<int>(prev_tokens.size());
 
+        // The prompt pass projects only the SOT and final rows when the prefix is the bare start
+        // sequence. Prompt, history or transcript-prefix tokens get the full projection: the row
+        // count picks the vocabulary matmul kernel and its rounding, and the selective shape
+        // changed decoding decisions there.
+        const bool selective_prompt_logits = prev_tokens.empty() && (!is_first_chunk || prefix_ids.empty());
+
         // Guard: prefix + 1 generated token must fit the decoder self-attention
         // window (only a pathological prompt_tokens > 444 trips this).
         if (seq_len + 1 > static_cast<int>(n_ctx_decoder)) {
@@ -2359,7 +2365,8 @@ transcribe_status whisper_run(transcribe_session * session, const float * pcm, i
                 // Only the SOT row for no-speech detection and the final row
                 // for sampling are consumed. Validation dumps retain the full
                 // vocabulary projection and log-softmax graph.
-                const bool full_prompt_logits = transcribe::debug::enabled();
+                const bool dump_prompt_logits = transcribe::debug::enabled();
+                const bool full_prompt_logits = dump_prompt_logits || !selective_prompt_logits;
                 const bool capture_no_speech = ti == 0 && !no_speech_prob_captured && no_speech_token_id >= 0 &&
                                                no_speech_token_id < static_cast<int>(vocab_size);
                 std::vector<int32_t> logits_rows;
@@ -2373,7 +2380,7 @@ transcribe_status whisper_run(transcribe_session * session, const float * pcm, i
                 DecoderBuild db     = build_decoder_graph_kv(cc->compute_ctx, cm->weights, cm->hparams, cc->kv_cache,
                                                              /*n_tokens=*/seq_len, /*n_past=*/0, T_enc_local,
                                                              /*kv_pad=*/kv_pad,
-                                                             /*skip_log_softmax=*/!full_prompt_logits,
+                                                             /*skip_log_softmax=*/!dump_prompt_logits,
                                                              cc->decoder_use_flash, logits_rows);
                 if (db.out == nullptr || db.graph == nullptr) {
                     return TRANSCRIBE_ERR_GGUF;
