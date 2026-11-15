@@ -80,14 +80,17 @@ struct KvCache {
 };
 
 // Allocate K/V tensors on `backend` and bind them to a fresh context.
-// Returns false on failure (only F16 / F32 KV types supported).
+// Returns false on failure (only F16 / F32 KV types supported). With
+// clear == false the contents are undefined until the caller runs kv_clear,
+// which lets the allocation overlap in-flight backend work.
 bool kv_init(KvCache &      cache,
              ggml_backend_t backend,
              int            n_ctx,
              int            n_kv_heads,
              int            head_dim,
              int            n_layer,
-             ggml_type      kv_type);
+             ggml_type      kv_type,
+             bool           clear = true);
 
 // Zero K and V (kv_init and kv_init_batched already return a zeroed cache).
 // Device buffers are cleared with a FILL graph on `backend`, host buffers or

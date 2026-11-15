@@ -765,11 +765,92 @@ transcribe_status run(transcribe_session *          session,
 
     transcribe::configure_sched_n_threads(cc->sched, cc->n_threads);
 
-    const int64_t t_enc_start = ggml_time_us();
-    t_enc_build_us            = t_enc_start - t_enc_build_start - t_subsample_us;
-    if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, eb.graph); gs != GGML_STATUS_SUCCESS) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr run: encoder graph compute failed (%d)", static_cast<int>(gs));
+    // The encoder runs asynchronously while the host builds the prompt and
+    // allocates the KV cache; both depend only on T_enc, a graph shape. The
+    // KV clear is device work, so it waits until the encoder is done.
+    const int d_enc = static_cast<int>(eb.out->ne[0]);
+    const int T_enc = static_cast<int>(eb.out->ne[1]);
+
+    std::vector<int32_t> prompt_ids;
+    std::vector<int64_t> audio_positions;
+    std::vector<int32_t> system_ids;
+    int                  T_prompt   = 0;
+    int                  prefix_len = 0;
+    int                  suffix_len = 0;
+    int                  max_new    = 0;
+
+    auto prepare_decode = [&]() -> transcribe_status {
+        if (const transcribe_status st = encode_system_context(
+                cm->tok, params, ceiling - k_gen_reserve - prompt_tokens_without_system(T_enc, lang_prefix_ptr),
+                system_ids);
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+        build_prompt_tokens(cm->hparams, cm->chat_tokens, T_enc, system_ids, lang_prefix_ptr, prompt_ids,
+                            audio_positions);
+        T_prompt   = static_cast<int>(prompt_ids.size());
+        prefix_len = audio_positions.empty() ? 0 : static_cast<int>(audio_positions.front());
+        suffix_len = T_prompt - prefix_len - T_enc;
+
+        // Input-length gate: audio + prompt + generation must fit the decoder
+        // context window. Reject an over-length clip here, before prefill/decode.
+        if (T_prompt + k_gen_reserve > ceiling) {
+            transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                                "qwen3_asr run: input too long — %d audio + %d prompt tokens "
+                                "leave no room for output within the %d-token context (need %d). "
+                                "Shorten the audio (see transcribe_capabilities.max_audio_ms) or "
+                                "split it into segments.",
+                                T_enc, prefix_len + suffix_len, ceiling, T_prompt + k_gen_reserve);
+            return TRANSCRIBE_ERR_INPUT_TOO_LONG;
+        }
+
+        max_new = transcribe::pick_decode_budget(
+            transcribe::predict_transcript_tokens(T_enc, cm->limits.ms_per_audio_token), k_gen_reserve, T_prompt,
+            ceiling);
+
+        // KV cache init (grow-to-fit, clamped to the context ceiling). Size to
+        // hold prompt + decode budget, rounded up to a power of two (the step
+        // graph's flash-attn path wants pow2 attention width). A smaller cache
+        // from an earlier run is freed and re-allocated.
+        int want_n_ctx = 1024;
+        while (want_n_ctx < T_prompt + max_new) {
+            want_n_ctx *= 2;
+        }
+        if (want_n_ctx > ceiling) {
+            want_n_ctx = ceiling;
+        }
+        if (cc->kv_cache.ctx != nullptr && cc->kv_cache.n_ctx < want_n_ctx) {
+            cc->kv_cache.free();
+        }
+        if (cc->kv_cache.ctx == nullptr) {
+            const ggml_type kv_type = (cc->kv_type == TRANSCRIBE_KV_TYPE_F32) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+            if (!transcribe::causal_lm::kv_init(cc->kv_cache, cm->plan.primary, want_n_ctx, cm->hparams.dec_n_kv_heads,
+                                                cm->hparams.dec_head_dim, cm->hparams.dec_n_layers, kv_type,
+                                                /*clear=*/false)) {
+                transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                                    "qwen3_asr run: KV cache allocation failed (n_ctx=%d, "
+                                    "%d kv-heads x %d head-dim x %d layers) — out of memory. "
+                                    "Lower transcribe_session_params.n_ctx or shorten the audio.",
+                                    want_n_ctx, cm->hparams.dec_n_kv_heads, cm->hparams.dec_head_dim,
+                                    cm->hparams.dec_n_layers);
+                return TRANSCRIBE_ERR_OOM;
+            }
+        }
+        return TRANSCRIBE_OK;
+    };
+
+    const int64_t     t_enc_start = ggml_time_us();
+    t_enc_build_us                = t_enc_start - t_enc_build_start - t_subsample_us;
+    const ggml_status enc_status  = ggml_backend_sched_graph_compute_async(cc->sched, eb.graph);
+    const transcribe_status prep_status = (enc_status == GGML_STATUS_SUCCESS) ? prepare_decode() : TRANSCRIBE_OK;
+    ggml_backend_sched_synchronize(cc->sched);
+    if (enc_status != GGML_STATUS_SUCCESS) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr run: encoder graph compute failed (%d)",
+                static_cast<int>(enc_status));
         return TRANSCRIBE_ERR_BACKEND;
+    }
+    if (prep_status != TRANSCRIBE_OK) {
+        return prep_status;
     }
     cc->t_encode_us = ggml_time_us() - t_enc_start + t_subsample_us;
 
@@ -794,85 +875,21 @@ transcribe_status run(transcribe_session *          session,
     // dropped the aftercnn pad rows (see encoder.cpp), so eb.out is exactly
     // [d_enc, T_enc] — the reference's `padded_embed[padded_mask_after_cnn]`
     // shape.
-    const int d_enc = static_cast<int>(eb.out->ne[0]);
-    const int T_enc = static_cast<int>(eb.out->ne[1]);
     cc->enc_host.resize(static_cast<size_t>(d_enc) * static_cast<size_t>(T_enc));
     const int64_t t_d2h_start = ggml_time_us();
     ggml_backend_tensor_get(eb.out, cc->enc_host.data(), 0, cc->enc_host.size() * sizeof(float));
     t_enc_d2h_us = ggml_time_us() - t_d2h_start;
 
-    // Decode phase begins. t_dec_start covers prompt + KV init + prefill
-    // build/compute + step loop (prefill is part of "decode" to users).
+    // Decode phase begins. t_dec_start covers the KV clear + prefill
+    // build/compute + step loop (prefill is part of "decode" to users); prompt
+    // construction and KV allocation overlapped the encoder above.
     const int64_t t_dec_start           = ggml_time_us();
     const int64_t t_prefill_build_start = t_dec_start;
 
-    // Prompt construction.
-    std::vector<int32_t> prompt_ids;
-    std::vector<int64_t> audio_positions;
-    std::vector<int32_t> system_ids;
-    if (const transcribe_status st = encode_system_context(
-            cm->tok, params, ceiling - k_gen_reserve - prompt_tokens_without_system(T_enc, lang_prefix_ptr),
-            system_ids);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    build_prompt_tokens(cm->hparams, cm->chat_tokens, T_enc, system_ids, lang_prefix_ptr, prompt_ids, audio_positions);
-    const int T_prompt   = static_cast<int>(prompt_ids.size());
-    const int prefix_len = audio_positions.empty() ? 0 : static_cast<int>(audio_positions.front());
-    const int suffix_len = T_prompt - prefix_len - T_enc;
-    (void) audio_positions;
-
-    // Input-length gate: audio + prompt + generation must fit the decoder
-    // context window. Reject an over-length clip here, before prefill/decode.
-    if (T_prompt + k_gen_reserve > ceiling) {
-        transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
-                            "qwen3_asr run: input too long — %d audio + %d prompt tokens "
-                            "leave no room for output within the %d-token context (need %d). "
-                            "Shorten the audio (see transcribe_capabilities.max_audio_ms) or "
-                            "split it into segments.",
-                            T_enc, prefix_len + suffix_len, ceiling, T_prompt + k_gen_reserve);
-        return TRANSCRIBE_ERR_INPUT_TOO_LONG;
-    }
-
-    const int max_new = transcribe::pick_decode_budget(
-        transcribe::predict_transcript_tokens(T_enc, cm->limits.ms_per_audio_token), k_gen_reserve, T_prompt, ceiling);
-
-    // KV cache init (grow-to-fit, clamped to the context ceiling). Size to
-    // hold prompt + decode budget, rounded up to a power of two (the step
-    // graph's flash-attn path wants pow2 attention width). A pre-allocated
-    // smaller cache is freed and re-allocated.
-    int want_n_ctx = 1024;
-    while (want_n_ctx < T_prompt + max_new) {
-        want_n_ctx *= 2;
-    }
-    if (want_n_ctx > ceiling) {
-        want_n_ctx = ceiling;
-    }
-    if (cc->kv_cache.ctx != nullptr && cc->kv_cache.n_ctx < want_n_ctx) {
-        cc->kv_cache.free();
-    }
-    if (cc->kv_cache.ctx == nullptr) {
-        ggml_type kv_type = GGML_TYPE_F16;
-        if (cc->kv_type == TRANSCRIBE_KV_TYPE_F32) {
-            kv_type = GGML_TYPE_F32;
-        }
-        if (!transcribe::causal_lm::kv_init(cc->kv_cache, cm->plan.primary, want_n_ctx, cm->hparams.dec_n_kv_heads,
-                                            cm->hparams.dec_head_dim, cm->hparams.dec_n_layers, kv_type)) {
-            transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
-                                "qwen3_asr run: KV cache allocation failed (n_ctx=%d, "
-                                "%d kv-heads x %d head-dim x %d layers) — out of memory. "
-                                "Lower transcribe_session_params.n_ctx or shorten the audio.",
-                                want_n_ctx, cm->hparams.dec_n_kv_heads, cm->hparams.dec_head_dim,
-                                cm->hparams.dec_n_layers);
-            return TRANSCRIBE_ERR_OOM;
-        }
-    } else {
-        // Clear stale positions for a fresh prefill.
-        transcribe::causal_lm::kv_clear(cc->kv_cache, cm->plan.primary);
-        cc->kv_cache.n    = 0;
-        cc->kv_cache.head = 0;
-    }
-
+    // A fresh cache is uninitialized; a reused one holds the previous run.
+    transcribe::causal_lm::kv_clear(cc->kv_cache, cm->plan.primary);
+    cc->kv_cache.n    = 0;
+    cc->kv_cache.head = 0;
     // Prefill graph. slice_last false: last block's FFN + final norm run on
     // every position (needed for dump parity). true: slice to just the final
     // position before the last FFN (llama.cpp's inp_out_ids trick, ~25 ms).

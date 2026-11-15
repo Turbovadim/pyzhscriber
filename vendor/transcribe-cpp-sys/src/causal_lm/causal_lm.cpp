@@ -98,7 +98,8 @@ bool kv_init(KvCache &      cache,
              int            n_kv_heads,
              int            head_dim,
              int            n_layer,
-             ggml_type      kv_type) {
+             ggml_type      kv_type,
+             bool           clear) {
     if (kv_type != GGML_TYPE_F16 && kv_type != GGML_TYPE_F32) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "causal_lm kv_init: unsupported kv_type=%d", static_cast<int>(kv_type));
         return false;
@@ -133,7 +134,9 @@ bool kv_init(KvCache &      cache,
     cache.n       = 0;
     cache.head    = 0;
     cache.n_batch = 1;
-    kv_clear(cache, backend);
+    if (clear) {
+        kv_clear(cache, backend);
+    }
     return true;
 }
 
