@@ -485,20 +485,15 @@ ggml_tensor * block_step(ggml_context *      ctx,
 
     ggml_tensor * x_norm = rms_norm(ctx, x, view.norm_attn_w, rms_eps);
 
-    ggml_tensor * Q;
-    ggml_tensor * K;
-    ggml_tensor * V;
-    if (view.attn_qkv_w != nullptr) {
-        project_qkv_packed(ctx, view, params, x_norm, Q, K, V);
-    } else {
-        Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);
-        K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);
-        V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);
+    // Separate projections even when attn_qkv_w is set: for one token the three
+    // mat-vecs already run concurrently, and the packed one measured no faster.
+    ggml_tensor * Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);
+    ggml_tensor * K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);
+    ggml_tensor * V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);
 
-        Q = ggml_reshape_4d(ctx, Q, head_dim, n_heads, 1, 1);
-        K = ggml_reshape_4d(ctx, K, head_dim, n_kv_heads, 1, 1);
-        V = ggml_reshape_4d(ctx, V, head_dim, n_kv_heads, 1, 1);
-    }
+    Q = ggml_reshape_4d(ctx, Q, head_dim, n_heads, 1, 1);
+    K = ggml_reshape_4d(ctx, K, head_dim, n_kv_heads, 1, 1);
+    V = ggml_reshape_4d(ctx, V, head_dim, n_kv_heads, 1, 1);
 
     if (view.attn_q_norm != nullptr) {
         Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, rms_eps), view.attn_q_norm);

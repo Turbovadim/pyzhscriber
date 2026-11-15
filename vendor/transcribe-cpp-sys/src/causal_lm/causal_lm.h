@@ -41,7 +41,8 @@ struct BlockView {
     ggml_tensor * attn_q_norm   = nullptr;  // [head_dim] per-head Q-norm, or null
     ggml_tensor * attn_k_norm   = nullptr;  // [head_dim] per-head K-norm, or null
     // Optional q||k||v alias filled by alias_qkv at load time; when set the
-    // block runs one projection instead of three (attn_q/k/v_w are unused).
+    // multi-token blocks (prefill, step_n, batched) run one projection
+    // instead of three. block_step keeps the separate ones.
     ggml_tensor * attn_qkv_w    = nullptr;  // [hidden, (n_heads + 2·n_kv_heads) * head_dim], or null
     // Packed gate+up filled by pack_gate_up at load time; the graph runs
     // one mul_mat + ggml_swiglu instead of two mul_mats + manual silu·mul.
