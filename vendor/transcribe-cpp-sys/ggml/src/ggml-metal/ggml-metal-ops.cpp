@@ -2730,7 +2730,34 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         //    default: break;
         //}
 
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op);
+        // the tensor kernel adds a bias, then GELU or a residual, in its store when the table fuses them
+        int n_fuse = 1;
+        const ggml_tensor * dst  = op;
+        const ggml_tensor * bias = nullptr;
+        const ggml_tensor * res  = nullptr;
+        bool                gelu = false;
+
+        if (props_dev->has_tensor) {
+            n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MM_BIAS);
+        }
+
+        if (n_fuse > 1) {
+            const ggml_tensor * add = ctx->node(idx + 1);
+            bias = add->src[0] == op ? add->src[1] : add->src[0];
+
+            if (n_fuse > 2) {
+                const ggml_tensor * last = ctx->node(idx + 2);
+                if (last->op == GGML_OP_UNARY) {
+                    gelu = true;
+                } else {
+                    res = last->src[0] == add ? last->src[1] : last->src[0];
+                }
+            }
+
+            dst = ctx->node(idx + n_fuse - 1);
+        }
+
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, bias != nullptr, gelu, res != nullptr);
 
         ggml_metal_kargs_mul_mm args = {
             /*.ne00 =*/ ne00,
@@ -2753,7 +2780,9 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(bias ? bias : dst), 4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res  ? res  : dst), 5);
 
         const size_t smem = pipeline.smem;
 
@@ -2764,6 +2793,8 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         const int nsg = pipeline.nsg;
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + nr1 - 1) / nr1), ((ne01 + nr0 - 1) / nr0), ne12 * ne13, 32, nsg, 1);
+
+        return n_fuse;
     } else {
         return ggml_metal_op_mul_mat_mv(ctx, idx);
     }

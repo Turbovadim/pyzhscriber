@@ -9,6 +9,11 @@ constant short FC_mul_mm_r2    [[function_constant(FC_MUL_MM + 4)]];
 constant short FC_mul_mm_r3    [[function_constant(FC_MUL_MM + 5)]];
 constant bool FC_mul_mm_id_amax [[function_constant(FC_MUL_MM + 6)]];
 
+// fused epilogue of the tensor kernel: dst = res + act(mm + bias), each step optional
+constant bool FC_mul_mm_bias [[function_constant(FC_MUL_MM + 10)]];
+constant bool FC_mul_mm_gelu [[function_constant(FC_MUL_MM + 11)]];
+constant bool FC_mul_mm_res  [[function_constant(FC_MUL_MM + 12)]];
+
 // each block_q contains 16*nl weights
 #ifdef GGML_METAL_HAS_TENSOR
 template<
@@ -21,6 +26,8 @@ kernel void kernel_mul_mm(
         device const char * srcA,
         device const char * srcB,
         device       char * dst,
+        device const char * bias,
+        device const char * res,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]],
@@ -136,6 +143,37 @@ kernel void kernel_mul_mm(
     // Store result tile to output matrix (with batch offset)
     // cT.store handles bounds checking via tD's extents (M, N)
     device float * dstBatch = (device float *)dst + im * N * M;
+
+    // same float operations, in the same order, as the separate ADD/GELU_ERF/ADD kernels
+    if (FC_mul_mm_bias || FC_mul_mm_gelu || FC_mul_mm_res) {
+        device const float * resBatch = (device const float *) res + im * N * M;
+
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (!cT.is_valid_element(i)) {
+                continue;
+            }
+
+            const auto ids = cT.get_multidimensional_index(i);
+            const int  m   = ra + ids[0];
+            const int  n   = rb + ids[1];
+
+            if (m >= M || n >= N) {
+                continue;
+            }
+
+            float v = cT[i];
+            if (FC_mul_mm_bias) {
+                v = v + ((device const float *) bias)[m];
+            }
+            if (FC_mul_mm_gelu) {
+                v = 0.5f*v*(1.0f + erf_approx<float>(SQRT_2_INV*v));
+            }
+            if (FC_mul_mm_res) {
+                v = resBatch[(int64_t) n*M + m] + v;
+            }
+            cT[i] = v;
+        }
+    }
 
     auto tD = tensor(dstBatch, dextents<int32_t, 2>(M, N), array<int, 2>({1, M}));
     cT.store(tD.slice(ra, rb));

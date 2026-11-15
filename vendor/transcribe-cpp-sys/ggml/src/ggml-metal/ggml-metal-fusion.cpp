@@ -706,6 +706,53 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+// MUL_MAT + bias ADD (+ GELU_ERF or residual ADD): the tensor mat-mat kernel applies them in its store.
+// the mat-mul must take that path, the bias is one contiguous F32 row of the output width and the
+// residual a contiguous F32 tensor of the output shape
+static bool ggml_metal_fusion_check_mul_mm_bias(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * mm  = nodes[0];
+    const ggml_tensor * add = nodes[1];
+
+    if (ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD || ggml_metal_op_mul_mat_use_mma(mm) ||
+        !ggml_metal_op_mul_mat_use_mm(mm, true) || mm->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+
+    const ggml_tensor * bias = add->src[0] == mm ? add->src[1] : add->src[0];
+    if (bias->type != GGML_TYPE_F32 || bias->ne[0] != mm->ne[0] || ggml_nelements(bias) != bias->ne[0] ||
+        !ggml_is_contiguous(bias) || !ggml_is_contiguous(add)) {
+        return false;
+    }
+
+    if (fusion->ops.size() == 2) {
+        return true;
+    }
+
+    const ggml_tensor * last = nodes[2];
+    if (!ggml_is_contiguous(last) || last->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (last->op == GGML_OP_UNARY) {
+        return last->src[0] == add && ggml_get_unary_op(last) == GGML_UNARY_OP_GELU_ERF;
+    }
+
+    const ggml_tensor * res = last->src[0] == add ? last->src[1] : last->src[0];
+
+    return res != add && res->type == GGML_TYPE_F32 && ggml_are_same_shape(res, mm) && ggml_is_contiguous(res);
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -756,6 +803,8 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 };
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_mul_mm_bias_gelu = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_mul_mm_bias_res  = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,       ops_norm_mul,               {},     false, ggml_metal_fusion_check_norm },
@@ -785,6 +834,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_REDUCE,     ops_moe_reduce_8,           {},     true,  ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_SSM_CONV_SILU,  ops_ssm_conv_silu,          {},     false, ggml_metal_fusion_check_ssm_conv_silu },
     { GGML_METAL_FUSION_MUL_MAT_ADD,    ops_mul_mat_add,            {},     false, ggml_metal_fusion_check_mul_mat_add },
+    { GGML_METAL_FUSION_MUL_MM_BIAS,    ops_mul_mat_add,            {},     false, ggml_metal_fusion_check_mul_mm_bias },
+    { GGML_METAL_FUSION_MUL_MM_BIAS,    ops_mul_mm_bias_gelu,       {},     false, ggml_metal_fusion_check_mul_mm_bias },
+    { GGML_METAL_FUSION_MUL_MM_BIAS,    ops_mul_mm_bias_res,        {},     false, ggml_metal_fusion_check_mul_mm_bias },
 };
 
 // ---- alloc deps -----------------------------------------------------------
