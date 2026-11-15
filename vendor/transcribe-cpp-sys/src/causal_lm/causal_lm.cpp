@@ -43,6 +43,42 @@ ggml_tensor * mul_mat_f32acc(ggml_context * ctx, ggml_tensor * w, ggml_tensor * 
     return y;
 }
 
+// Q/K/V from one mul_mat over the packed [hidden, q_dim + 2*kv_dim] weight, as
+// [head_dim, heads, ne1, ne2] views of the fused output (ne1/ne2 = x's token
+// axes). Rows of a mul_mat are computed independently, so the values match
+// three separate projections bit for bit; the win is one wide dispatch
+// instead of three narrow ones.
+void project_qkv_packed(ggml_context *      ctx,
+                        const BlockView &   view,
+                        const BlockParams & p,
+                        ggml_tensor *       x_norm,
+                        ggml_tensor *&      Q,
+                        ggml_tensor *&      K,
+                        ggml_tensor *&      V) {
+    ggml_tensor * qkv    = mul_mat_f32acc(ctx, view.attn_qkv_w, x_norm);
+    const size_t  es     = ggml_element_size(qkv);
+    const int64_t hd     = p.head_dim;
+    const int64_t q_dim  = p.n_heads * hd;
+    const int64_t kv_dim = p.n_kv_heads * hd;
+    auto          slice  = [&](int64_t heads, int64_t offset) {
+        return ggml_view_4d(ctx, qkv, hd, heads, qkv->ne[1], qkv->ne[2], es * hd, qkv->nb[1], qkv->nb[2],
+                            es * static_cast<size_t>(offset));
+    };
+    Q = slice(p.n_heads, 0);
+    K = slice(p.n_kv_heads, q_dim);
+    V = slice(p.n_kv_heads, q_dim + kv_dim);
+}
+
+// [kv_dim, ne1, ne2] rows of a K or V tensor. A packed-QKV slice is strided
+// across tokens (uniformly, by its row stride nb[2]), so it is viewed instead
+// of reshaped; everything else reshapes exactly as before.
+ggml_tensor * kv_rows(ggml_context * ctx, ggml_tensor * t, int64_t kv_dim, int64_t ne1, int64_t ne2) {
+    if (ggml_is_contiguous(t)) {
+        return ggml_reshape_3d(ctx, t, kv_dim, ne1, ne2);
+    }
+    return ggml_view_3d(ctx, t, kv_dim, ne1, ne2, t->nb[2], t->nb[2] * ne1, 0);
+}
+
 }  // namespace
 
 void KvCache::free() {
@@ -303,15 +339,22 @@ ggml_tensor * block_prefill(ggml_context *      ctx,
 
     ggml_tensor * x_norm = rms_norm(ctx, x, view.norm_attn_w, rms_eps);
 
-    // Q/K/V projections (bias-free on Qwen3). Packing into one mul_mat
-    // consistently regresses on Metal; left separate.
-    ggml_tensor * Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);
-    ggml_tensor * K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);
-    ggml_tensor * V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);
+    // Q/K/V projections (bias-free on Qwen3), packed when the family aliased
+    // adjacent q/k/v weights (see BlockView::attn_qkv_w).
+    ggml_tensor * Q;
+    ggml_tensor * K;
+    ggml_tensor * V;
+    if (view.attn_qkv_w != nullptr) {
+        project_qkv_packed(ctx, view, params, x_norm, Q, K, V);
+    } else {
+        Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);
+        K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);
+        V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);
 
-    Q = ggml_reshape_4d(ctx, Q, head_dim, n_heads, T_seq, 1);
-    K = ggml_reshape_4d(ctx, K, head_dim, n_kv_heads, T_seq, 1);
-    V = ggml_reshape_4d(ctx, V, head_dim, n_kv_heads, T_seq, 1);
+        Q = ggml_reshape_4d(ctx, Q, head_dim, n_heads, T_seq, 1);
+        K = ggml_reshape_4d(ctx, K, head_dim, n_kv_heads, T_seq, 1);
+        V = ggml_reshape_4d(ctx, V, head_dim, n_kv_heads, T_seq, 1);
+    }
 
     // Per-head Q/K RMSNorm is a Qwen3 feature; Llama-style decoders ship no
     // q_norm/k_norm tensors, so the call site leaves these slots null and we
@@ -442,13 +485,20 @@ ggml_tensor * block_step(ggml_context *      ctx,
 
     ggml_tensor * x_norm = rms_norm(ctx, x, view.norm_attn_w, rms_eps);
 
-    ggml_tensor * Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);
-    ggml_tensor * K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);
-    ggml_tensor * V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);
+    ggml_tensor * Q;
+    ggml_tensor * K;
+    ggml_tensor * V;
+    if (view.attn_qkv_w != nullptr) {
+        project_qkv_packed(ctx, view, params, x_norm, Q, K, V);
+    } else {
+        Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);
+        K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);
+        V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);
 
-    Q = ggml_reshape_4d(ctx, Q, head_dim, n_heads, 1, 1);
-    K = ggml_reshape_4d(ctx, K, head_dim, n_kv_heads, 1, 1);
-    V = ggml_reshape_4d(ctx, V, head_dim, n_kv_heads, 1, 1);
+        Q = ggml_reshape_4d(ctx, Q, head_dim, n_heads, 1, 1);
+        K = ggml_reshape_4d(ctx, K, head_dim, n_kv_heads, 1, 1);
+        V = ggml_reshape_4d(ctx, V, head_dim, n_kv_heads, 1, 1);
+    }
 
     if (view.attn_q_norm != nullptr) {
         Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, rms_eps), view.attn_q_norm);
@@ -559,13 +609,20 @@ ggml_tensor * block_step_n(ggml_context *      ctx,
 
     ggml_tensor * x_norm = rms_norm(ctx, x, view.norm_attn_w, rms_eps);
 
-    ggml_tensor * Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);
-    ggml_tensor * K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);
-    ggml_tensor * V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);
+    ggml_tensor * Q;
+    ggml_tensor * K;
+    ggml_tensor * V;
+    if (view.attn_qkv_w != nullptr) {
+        project_qkv_packed(ctx, view, params, x_norm, Q, K, V);
+    } else {
+        Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);
+        K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);
+        V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);
 
-    Q = ggml_reshape_4d(ctx, Q, head_dim, n_heads, T_seq, 1);
-    K = ggml_reshape_4d(ctx, K, head_dim, n_kv_heads, T_seq, 1);
-    V = ggml_reshape_4d(ctx, V, head_dim, n_kv_heads, T_seq, 1);
+        Q = ggml_reshape_4d(ctx, Q, head_dim, n_heads, T_seq, 1);
+        K = ggml_reshape_4d(ctx, K, head_dim, n_kv_heads, T_seq, 1);
+        V = ggml_reshape_4d(ctx, V, head_dim, n_kv_heads, T_seq, 1);
+    }
 
     if (view.attn_q_norm != nullptr) {
         Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, rms_eps), view.attn_q_norm);
@@ -587,8 +644,8 @@ ggml_tensor * block_step_n(ggml_context *      ctx,
         ggml_tensor * k_layer = ggml_view_2d(ctx, kv_cache.self_k, kv_dim, n_ctx, k_elem * kv_dim, layer_off_k);
         ggml_tensor * v_layer = ggml_view_2d(ctx, kv_cache.self_v, kv_dim, n_ctx, v_elem * kv_dim, layer_off_v);
 
-        ggml_tensor * K_rows = ggml_reshape_2d(ctx, K, kv_dim, T_seq);
-        ggml_tensor * V_rows = ggml_reshape_2d(ctx, V, kv_dim, T_seq);
+        ggml_tensor * K_rows = kv_rows(ctx, K, kv_dim, T_seq, 1);
+        ggml_tensor * V_rows = kv_rows(ctx, V, kv_dim, T_seq, 1);
 
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_layer, K_rows, kv_idx));
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_layer, V_rows, kv_idx));
@@ -673,15 +730,22 @@ ggml_tensor * block_step_batched(ggml_context *      ctx,
 
     ggml_tensor * x_norm = rms_norm(ctx, x, view.norm_attn_w, rms_eps);
 
-    ggml_tensor * Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);  // [q_dim, B]
-    ggml_tensor * K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);  // [kv_dim, B]
-    ggml_tensor * V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);  // [kv_dim, B]
-
     // Batch on ne[2] (the per-token/position axis) so RoPE applies each
     // utterance's own position. T == 1 per utterance, so ne[2] == B.
-    Q = ggml_reshape_3d(ctx, Q, head_dim, n_heads, B);
-    K = ggml_reshape_3d(ctx, K, head_dim, n_kv_heads, B);
-    V = ggml_reshape_3d(ctx, V, head_dim, n_kv_heads, B);
+    ggml_tensor * Q;
+    ggml_tensor * K;
+    ggml_tensor * V;
+    if (view.attn_qkv_w != nullptr) {
+        project_qkv_packed(ctx, view, params, x_norm, Q, K, V);
+    } else {
+        Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);  // [q_dim, B]
+        K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);  // [kv_dim, B]
+        V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);  // [kv_dim, B]
+
+        Q = ggml_reshape_3d(ctx, Q, head_dim, n_heads, B);
+        K = ggml_reshape_3d(ctx, K, head_dim, n_kv_heads, B);
+        V = ggml_reshape_3d(ctx, V, head_dim, n_kv_heads, B);
+    }
 
     if (view.attn_q_norm != nullptr) {
         Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, rms_eps), view.attn_q_norm);
@@ -707,8 +771,8 @@ ggml_tensor * block_step_batched(ggml_context *      ctx,
         ggml_tensor * v_layer =
             ggml_view_3d(ctx, kv_cache.self_v, kv_dim, n_ctx, B, v_elem * kv_dim, v_elem * kv_dim * n_ctx, layer_off_v);
 
-        ggml_tensor * K_row = ggml_reshape_3d(ctx, K, kv_dim, 1, B);
-        ggml_tensor * V_row = ggml_reshape_3d(ctx, V, kv_dim, 1, B);
+        ggml_tensor * K_row = kv_rows(ctx, K, kv_dim, 1, B);
+        ggml_tensor * V_row = kv_rows(ctx, V, kv_dim, 1, B);
 
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_layer, K_row, kv_idx));
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_layer, V_row, kv_idx));
@@ -786,13 +850,20 @@ ggml_tensor * block_prefill_batched(ggml_context *      ctx,
 
     ggml_tensor * x_norm = rms_norm(ctx, x, view.norm_attn_w, rms_eps);
 
-    ggml_tensor * Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);  // [q_dim, T, B]
-    ggml_tensor * K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);  // [kv_dim, T, B]
-    ggml_tensor * V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);  // [kv_dim, T, B]
+    ggml_tensor * Q;
+    ggml_tensor * K;
+    ggml_tensor * V;
+    if (view.attn_qkv_w != nullptr) {
+        project_qkv_packed(ctx, view, params, x_norm, Q, K, V);
+    } else {
+        Q = mul_mat_f32acc(ctx, view.attn_q_w, x_norm);  // [q_dim, T, B]
+        K = mul_mat_f32acc(ctx, view.attn_k_w, x_norm);  // [kv_dim, T, B]
+        V = mul_mat_f32acc(ctx, view.attn_v_w, x_norm);  // [kv_dim, T, B]
 
-    Q = ggml_reshape_4d(ctx, Q, head_dim, n_heads, T, B);
-    K = ggml_reshape_4d(ctx, K, head_dim, n_kv_heads, T, B);
-    V = ggml_reshape_4d(ctx, V, head_dim, n_kv_heads, T, B);
+        Q = ggml_reshape_4d(ctx, Q, head_dim, n_heads, T, B);
+        K = ggml_reshape_4d(ctx, K, head_dim, n_kv_heads, T, B);
+        V = ggml_reshape_4d(ctx, V, head_dim, n_kv_heads, T, B);
+    }
 
     if (view.attn_q_norm != nullptr) {
         Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, rms_eps), view.attn_q_norm);
@@ -817,8 +888,8 @@ ggml_tensor * block_prefill_batched(ggml_context *      ctx,
             ggml_view_3d(ctx, kv_cache.self_v, kv_dim, n_ctx, B, v_elem * kv_dim, v_elem * kv_dim * n_ctx, layer_off_v);
 
         // K/V are [head_dim, n_kv_heads, T, B]; collapse heads -> [kv_dim, T, B].
-        ggml_tensor * K_rows = ggml_reshape_3d(ctx, K, kv_dim, T, B);
-        ggml_tensor * V_rows = ggml_reshape_3d(ctx, V, kv_dim, T, B);
+        ggml_tensor * K_rows = kv_rows(ctx, K, kv_dim, T, B);
+        ggml_tensor * V_rows = kv_rows(ctx, V, kv_dim, T, B);
 
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_layer, K_rows, kv_idx));
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_layer, V_rows, kv_idx));
@@ -908,9 +979,9 @@ const char * alias_skip_name(AliasSkip why) {
     return "unknown";
 }
 
-// Whether a block's gate/up bytes are already in packed layout: gate_w's bytes
-// immediately followed by up_w's inside one backend buffer, so a
-// [hidden, 2*intermediate] tensor starting at gate_w->data is the fused tensor.
+// Whether `first`'s bytes are immediately followed by `second`'s inside one
+// backend buffer, so a fused tensor starting at first->data covers both (for
+// gate/up: a [hidden, 2*intermediate] tensor at gate_w->data).
 //
 // That is the normal case. The converter writes `ffn.up.weight` straight after
 // `ffn.gate.weight` (verified for granite 4.0/4.1/plus, canary-qwen, qwen3-asr,
@@ -922,21 +993,21 @@ const char * alias_skip_name(AliasSkip why) {
 //
 // Deliberately conservative. Anything unexpected falls back to the copying
 // path, which is what every model got before this existed, and says why.
-AliasSkip gate_up_alias_skip(const GateUpEntry & e, size_t fused_bytes) {
-    ggml_backend_buffer_t buffer = e.gate_w->buffer;
-    if (buffer == nullptr || buffer != e.up_w->buffer) {
+AliasSkip alias_skip(ggml_tensor * first, ggml_tensor * second, ggml_tensor * fused, size_t fused_bytes) {
+    ggml_backend_buffer_t buffer = first->buffer;
+    if (buffer == nullptr || buffer != second->buffer) {
         return AliasSkip::NotInOneBuffer;
     }
-    if (e.gate_w->data == nullptr || e.up_w->data == nullptr) {
+    if (first->data == nullptr || second->data == nullptr) {
         return AliasSkip::NotInOneBuffer;
     }
-    if (e.gate_w->view_src != nullptr || e.up_w->view_src != nullptr) {
+    if (first->view_src != nullptr || second->view_src != nullptr) {
         return AliasSkip::IsAView;
     }
-    if (!ggml_is_contiguous(e.gate_w) || !ggml_is_contiguous(e.up_w)) {
+    if (!ggml_is_contiguous(first) || !ggml_is_contiguous(second)) {
         return AliasSkip::NotContiguous;
     }
-    if (static_cast<const char *>(e.gate_w->data) + ggml_nbytes(e.gate_w) != e.up_w->data) {
+    if (static_cast<const char *>(first->data) + ggml_nbytes(first) != second->data) {
         return AliasSkip::NotAdjacent;
     }
 
@@ -956,7 +1027,7 @@ AliasSkip gate_up_alias_skip(const GateUpEntry & e, size_t fused_bytes) {
 
     // Some devices pad or reshape a tensor's storage (see load_common's mmap
     // gating); the fused tensor is only valid if it occupies exactly its bytes.
-    if (ggml_backend_buffer_get_alloc_size(buffer, *e.gate_up_w_out) != fused_bytes) {
+    if (ggml_backend_buffer_get_alloc_size(buffer, fused) != fused_bytes) {
         return AliasSkip::PaddedStorage;
     }
     return AliasSkip::None;
@@ -1069,7 +1140,7 @@ transcribe_status pack_gate_up(ggml_backend_t                   backend,
         const GateUpEntry & e          = entries[i];
         ggml_tensor *       gate_up    = *e.gate_up_w_out;
         const size_t        fused_size = ggml_nbytes(gate_up);
-        const AliasSkip     skip       = alias_allowed ? gate_up_alias_skip(e, fused_size) : AliasSkip::DisabledByEnv;
+        const AliasSkip     skip       = alias_allowed ? alias_skip(e.gate_w, e.up_w, gate_up, fused_size) : AliasSkip::DisabledByEnv;
         if (skip != AliasSkip::None) {
             ++skipped[static_cast<size_t>(skip)];
             copied.push_back(i);
@@ -1116,6 +1187,41 @@ transcribe_status pack_gate_up(ggml_backend_t                   backend,
     }
 
     log_alias_summary(error_tag, n_aliased, entries.size(), aliased_bytes, skipped);
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status alias_qkv(const std::vector<QkvEntry> & entries,
+                            PackedGateUpHandles &         out_handles,
+                            const char *                  error_tag) {
+    if (env::flag("TRANSCRIBE_NO_QKV_ALIAS") || entries.empty()) {
+        return TRANSCRIBE_OK;
+    }
+    ggml_init_params params{};
+    params.mem_size = entries.size() * ggml_tensor_overhead() + 1024;
+    params.no_alloc = true;
+    out_handles.ctx = ggml_init(params);
+    if (out_handles.ctx == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: alias_qkv ggml_init failed", error_tag);
+        return TRANSCRIBE_ERR_OOM;
+    }
+    size_t n_aliased = 0;
+    for (const QkvEntry & e : entries) {
+        if (e.q_w->type != e.k_w->type || e.k_w->type != e.v_w->type || e.q_w->ne[0] != e.k_w->ne[0] ||
+            e.k_w->ne[0] != e.v_w->ne[0]) {
+            continue;
+        }
+        ggml_tensor * qkv  = ggml_new_tensor_2d(out_handles.ctx, e.q_w->type, e.q_w->ne[0],
+                                                e.q_w->ne[1] + e.k_w->ne[1] + e.v_w->ne[1]);
+        const size_t  size = ggml_nbytes(qkv);
+        if (alias_skip(e.q_w, e.k_w, qkv, size) != AliasSkip::None ||
+            alias_skip(e.k_w, e.v_w, qkv, size) != AliasSkip::None ||
+            ggml_backend_tensor_alloc(e.q_w->buffer, qkv, e.q_w->data) != GGML_STATUS_SUCCESS) {
+            continue;
+        }
+        *e.qkv_w_out = qkv;
+        ++n_aliased;
+    }
+    log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: q+k+v aliased for %zu/%zu blocks", error_tag, n_aliased, entries.size());
     return TRANSCRIBE_OK;
 }
 

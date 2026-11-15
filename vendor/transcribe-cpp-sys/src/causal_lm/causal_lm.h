@@ -40,6 +40,9 @@ struct BlockView {
     // Voxtral's Ministral backbone); helpers skip the norm when null.
     ggml_tensor * attn_q_norm   = nullptr;  // [head_dim] per-head Q-norm, or null
     ggml_tensor * attn_k_norm   = nullptr;  // [head_dim] per-head K-norm, or null
+    // Optional q||k||v alias filled by alias_qkv at load time; when set the
+    // block runs one projection instead of three (attn_q/k/v_w are unused).
+    ggml_tensor * attn_qkv_w    = nullptr;  // [hidden, (n_heads + 2·n_kv_heads) * head_dim], or null
     // Packed gate+up filled by pack_gate_up at load time; the graph runs
     // one mul_mat + ggml_swiglu instead of two mul_mats + manual silu·mul.
     ggml_tensor * ffn_gate_up_w = nullptr;  // [hidden, 2·intermediate]
@@ -301,6 +304,22 @@ struct PackedGateUpHandles {
 
     void free();
 };
+
+struct QkvEntry {
+    ggml_tensor *  q_w;
+    ggml_tensor *  k_w;
+    ggml_tensor *  v_w;
+    ggml_tensor ** qkv_w_out;
+};
+
+// Give each block whose q, k and v weights sit back to back in one backend
+// buffer a [hidden, q_rows + k_rows + v_rows] tensor over those same bytes
+// (allocated in `out_handles.ctx`; nothing is copied). Blocks that cannot
+// alias, or all of them under TRANSCRIBE_NO_QKV_ALIAS, keep *qkv_w_out null
+// and the separate projections. The tensors must not outlive the weights.
+transcribe_status alias_qkv(const std::vector<QkvEntry> & entries,
+                            PackedGateUpHandles &         out_handles,
+                            const char *                  error_tag);
 
 // Allocate a packed context + a [hidden, 2·intermediate] tensor per block,
 // then give each one the bytes of gate followed by up. Compatible with

@@ -80,6 +80,7 @@ struct QwenAsrModel final : public transcribe_model {
     transcribe::BackendPlan                    plan;
     transcribe::load_common::WeightStorage     weight_storage;
     transcribe::causal_lm::PackedGateUpHandles packed_gate_up;
+    transcribe::causal_lm::PackedGateUpHandles packed_qkv;
 
     std::optional<transcribe::MelFrontend> mel;
 

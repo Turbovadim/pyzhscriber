@@ -192,6 +192,8 @@ struct QwenAsrDecBlock {
     // load time from ffn_gate_w + ffn_up_w by causal_lm::pack_gate_up();
     // the graph uses this for one mul_mat instead of two.
     ggml_tensor * ffn_gate_up_w = nullptr;  // [hidden, 2*intermediate]
+    // q||k||v alias set by causal_lm::alias_qkv when the three are adjacent.
+    ggml_tensor * attn_qkv_w    = nullptr;  // [hidden, q_dim + 2*kv_dim], or null
 };
 
 struct QwenAsrDecFinal {

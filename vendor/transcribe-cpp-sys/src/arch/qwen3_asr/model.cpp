@@ -56,6 +56,7 @@ QwenAsrModel::~QwenAsrModel() {
     }
     weight_storage.reset();
     packed_gate_up.free();
+    packed_qkv.free();
     for (auto it = plan.scheduler_list.rbegin(); it != plan.scheduler_list.rend(); ++it) {
         safe_backend_free(*it);
     }
@@ -268,6 +269,17 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
                                                     entries, m->packed_gate_up, "qwen3_asr");
             st != TRANSCRIBE_OK) {
             m->packed_gate_up.free();
+            return st;
+        }
+    }
+    {
+        std::vector<transcribe::causal_lm::QkvEntry> entries;
+        entries.reserve(m->weights.dec_blocks.size());
+        for (auto & b : m->weights.dec_blocks) {
+            entries.push_back({ b.attn_q_w, b.attn_k_w, b.attn_v_w, &b.attn_qkv_w });
+        }
+        if (const transcribe_status st = transcribe::causal_lm::alias_qkv(entries, m->packed_qkv, "qwen3_asr");
+            st != TRANSCRIBE_OK) {
             return st;
         }
     }
