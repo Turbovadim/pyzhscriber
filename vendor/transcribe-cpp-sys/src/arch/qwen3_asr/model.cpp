@@ -281,19 +281,28 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
         m->mel.emplace(cfg);
     }
 
-    // Reopen with no_alloc to build the tensor catalog.
-    gguf_init_params init_params{};
-    init_params.no_alloc = true;
-    init_params.ctx      = &m->ctx_meta;
-
-    gguf_context * gguf_data = gguf_init_from_file(loader.path().c_str(), init_params);
-    if (gguf_data == nullptr) {
-        return TRANSCRIBE_ERR_GGUF;
+    // Tensor catalog: the no_alloc tensors gguf_init_from_file(ctx=...) would
+    // create, built from the header the Loader already parsed instead of
+    // re-reading it (the 151k-entry vocab makes that parse ~20 ms).
+    const gguf_context * gguf_data = loader.gguf();
+    {
+        const int64_t    n_tensors = gguf_get_n_tensors(gguf_data);
+        ggml_init_params ip{};
+        ip.mem_size = static_cast<size_t>(n_tensors) * ggml_tensor_overhead();
+        ip.no_alloc = true;
+        m->ctx_meta = ggml_init(ip);
+        if (m->ctx_meta == nullptr) {
+            return TRANSCRIBE_ERR_OOM;
+        }
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            ggml_tensor * t = ggml_new_tensor(m->ctx_meta, gguf_get_tensor_type(gguf_data, i), GGML_MAX_DIMS,
+                                              gguf_get_tensor_ne(gguf_data, i));
+            ggml_set_name(t, gguf_get_tensor_name(gguf_data, i));
+        }
     }
 
     if (const transcribe_status st = build_qwen3_asr_weights(m->ctx_meta, m->hparams, m->weights);
         st != TRANSCRIBE_OK) {
-        gguf_free(gguf_data);
         return st;
     }
 
@@ -302,7 +311,6 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
     if (const transcribe_status st = transcribe::load_common::init_backends(
             backend_req, (params != nullptr) ? params->device : nullptr, "qwen3_asr", m->plan);
         st != TRANSCRIBE_OK) {
-        gguf_free(gguf_data);
         return st;
     }
     m->backend         = ggml_backend_name(m->plan.primary);
@@ -311,10 +319,8 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
     if (const transcribe_status st = transcribe::load_common::load_weights(
             loader.path(), gguf_data, m->ctx_meta, m->plan, params, "qwen3_asr", m->weight_storage);
         st != TRANSCRIBE_OK) {
-        gguf_free(gguf_data);
         return st;
     }
-    gguf_free(gguf_data);
 
     // Pack gate+up into a separate session + backend buffer so the FFN
     // can run a single mul_mat instead of two. ctx_meta is sized
