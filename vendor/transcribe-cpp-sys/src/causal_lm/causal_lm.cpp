@@ -60,6 +60,38 @@ void KvCache::free() {
     head   = 0;
 }
 
+void kv_clear(KvCache & cache, ggml_backend_t backend) {
+    if (cache.buffer == nullptr) {
+        return;
+    }
+    // A memset on a fresh device-shared buffer pays a CPU page fault per page
+    // (~7 ms for 224 MiB on Metal); a FILL op on the device does not.
+    if (!ggml_backend_buffer_is_host(cache.buffer)) {
+        ggml_init_params params{};
+        params.mem_size = 4 * ggml_tensor_overhead() + ggml_graph_overhead_custom(4, false);
+        params.no_alloc = true;
+        if (ggml_context * ctx = ggml_init(params)) {
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 4, false);
+            bool          ok = true;
+            for (ggml_tensor * t : { cache.self_k, cache.self_v }) {
+                // Row view so the device kernel parallelizes across rows.
+                const int64_t row  = t->ne[0] / cache.n_ctx;
+                ggml_tensor * rows = ggml_view_2d(ctx, t, row, cache.n_ctx, row * ggml_element_size(t), 0);
+                ggml_tensor * fill = ggml_fill_inplace(ctx, rows, 0.0f);
+                ok = ok && ggml_backend_view_init(rows) == GGML_STATUS_SUCCESS &&
+                     ggml_backend_view_init(fill) == GGML_STATUS_SUCCESS && ggml_backend_supports_op(backend, fill);
+                ggml_build_forward_expand(gf, fill);
+            }
+            ok = ok && ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+            ggml_free(ctx);
+            if (ok) {
+                return;
+            }
+        }
+    }
+    ggml_backend_buffer_clear(cache.buffer, 0);
+}
+
 bool kv_init(KvCache &      cache,
              ggml_backend_t backend,
              int            n_ctx,
@@ -97,12 +129,11 @@ bool kv_init(KvCache &      cache,
         cache.ctx = nullptr;
         return false;
     }
-    ggml_backend_buffer_clear(cache.buffer, 0);
-
     cache.n_ctx   = n_ctx;
     cache.n       = 0;
     cache.head    = 0;
     cache.n_batch = 1;
+    kv_clear(cache, backend);
     return true;
 }
 
@@ -183,12 +214,11 @@ bool kv_init_batched(KvCache &      cache,
         cache.ctx = nullptr;
         return false;
     }
-    ggml_backend_buffer_clear(cache.buffer, 0);
-
     cache.n_ctx   = n_ctx;
     cache.n       = 0;
     cache.head    = 0;
     cache.n_batch = n_batch;
+    kv_clear(cache, backend);
     return true;
 }
 

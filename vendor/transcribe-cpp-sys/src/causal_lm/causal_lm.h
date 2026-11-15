@@ -89,6 +89,11 @@ bool kv_init(KvCache &      cache,
              int            n_layer,
              ggml_type      kv_type);
 
+// Zero K and V (kv_init and kv_init_batched already return a zeroed cache).
+// Device buffers are cleared with a FILL graph on `backend`, host buffers or
+// backends without FILL with ggml_backend_buffer_clear.
+void kv_clear(KvCache & cache, ggml_backend_t backend);
+
 // Batched variant: allocates [n_kv_heads · head_dim · n_ctx · n_batch · n_layer]
 // flat per K and V, laid out (slowest → fastest) layer, batch, position, head,
 // dim. With n_batch == 1 the size and layout match kv_init. Sets cache.n_batch.

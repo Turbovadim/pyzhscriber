@@ -299,26 +299,8 @@ transcribe_status init_context(transcribe_model *                model,
     cc->decoder_use_flash = true;
     transcribe::flash::apply_env_overrides(cc->encoder_use_flash, cc->decoder_use_flash);
 
-    // Pre-allocate KV cache at context creation so the first run
-    // doesn't pay the allocation cost inside the decode phase.
-    auto * cm = static_cast<QwenAsrModel *>(model);
-    {
-        ggml_type kv_type = GGML_TYPE_F16;
-        if (cc->kv_type == TRANSCRIBE_KV_TYPE_F32) {
-            kv_type = GGML_TYPE_F32;
-        }
-        if (!transcribe::causal_lm::kv_init(cc->kv_cache, cm->plan.primary,
-                                            /*n_ctx=*/2048, cm->hparams.dec_n_kv_heads, cm->hparams.dec_head_dim,
-                                            cm->hparams.dec_n_layers, kv_type)) {
-            transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
-                                "qwen3_asr init_context: KV cache allocation failed "
-                                "(n_ctx=2048, %d kv-heads x %d head-dim x %d layers) — "
-                                "out of memory.",
-                                cm->hparams.dec_n_kv_heads, cm->hparams.dec_head_dim, cm->hparams.dec_n_layers);
-            return TRANSCRIBE_ERR_OOM;
-        }
-    }
-
+    // The KV cache is allocated by run, sized to the clip: a fresh session per
+    // dictation then pays for 1024 positions instead of a fixed 2048.
     *out_ctx = cc.release();
     return TRANSCRIBE_OK;
 }
@@ -886,9 +868,7 @@ transcribe_status run(transcribe_session *          session,
         }
     } else {
         // Clear stale positions for a fresh prefill.
-        if (cc->kv_cache.buffer != nullptr) {
-            ggml_backend_buffer_clear(cc->kv_cache.buffer, 0);
-        }
+        transcribe::causal_lm::kv_clear(cc->kv_cache, cm->plan.primary);
         cc->kv_cache.n    = 0;
         cc->kv_cache.head = 0;
     }
@@ -1767,8 +1747,8 @@ transcribe_status run_batch(transcribe_session *          session,
         }
         cc->kv_batch_cap   = n;
         cc->kv_batch_n_ctx = max_n_kv;
-    } else if (cc->kv_cache_batch.buffer != nullptr) {
-        ggml_backend_buffer_clear(cc->kv_cache_batch.buffer, 0);
+    } else {
+        transcribe::causal_lm::kv_clear(cc->kv_cache_batch, cm->plan.primary);
     }
 
     const int64_t t_prefpass0 = ggml_time_us();
