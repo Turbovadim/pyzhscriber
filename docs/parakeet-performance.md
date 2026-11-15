@@ -4,31 +4,35 @@ November 15, 2026. Baseline: `1669514` (engine `6c7304e`). Measured with `parake
 
 ## Changes
 
-1. **Few-row matmul kernel for encoder inputs up to 48 frames.** Metal's few-row MMA kernel handled at most 16 activation rows; above that it switched to `mul_mm`, which costs about three times as much for these Q8_0 weights at dictation lengths (96 chained 1024x4096 matmuls: 3.3 ms at 16 rows, 9.7 ms at 17). Encoder time doubled at about 1.3 s of audio. A new opt-in mul_mat hint, `GGML_HINT_SRC1_FEW_ROWS`, lets the MMA kernel tile up to 48 rows; beyond that `mul_mm` wins again. Only the Parakeet encoder graph sets the hint, so every other family keeps its kernel selection.
+1. **Few-row matmul kernel for encoder inputs up to 48 frames.** Metal's few-row MMA kernel handled at most 16 activation rows; above that it switched to `mul_mm`, which costs about three times as much for these Q8_0 weights at dictation lengths (96 chained 1024x4096 matmuls: 3.3 ms at 16 rows, 9.7 ms at 17). Encoder time doubled at about 1.3 s of audio. A new opt-in mul_mat hint, `GGML_HINT_SRC1_FEW_ROWS`, lets the MMA kernel tile up to 48 rows; beyond that `mul_mm` wins again. Only the Parakeet encoder graph sets the hint, so every other family keeps its kernel selection. This is the only change that is not bit-exact (see below).
 2. **Q8_0 decoder weights stay Q8_0.** The predictor LSTM, joint projections and embedding were dequantized to fp32 at load: about 72 MB of copies, all read on every decoder step. Q8_0 weights now stay Q8_0, and a NEON kernel multiplies them by the fp32 activations directly. Unlike ggml's Q8_0 matmul, it does not quantize the activations, so only the summation order changes. The embedding is dequantized one row per step. Other weight types keep the fp32 path.
 3. **Fused decoder steps.** Each LSTM layer step (both gate matvecs, bias, activations and cell update) is one custom op split by hidden unit, and the joint network is two ops instead of six. The fused ops reuse ggml-cpu's activation definitions and operation order.
-4. **Batched token confidences.** The TDT entropy confidence over all 8,193 logits ran serially for every emitted token. Tokens now queue their logits and are scored up to 64 at a time on the decoder pool with the same function. All 5,644 confidences on the 300-clip manifest are bit-identical to the unbatched code.
+4. **Batched token confidences.** The TDT entropy confidence over all 8,193 logits ran serially for every emitted token. Tokens now queue their logits and are scored up to 64 at a time on the decoder pool with the same function.
+5. **32-bit index math in Metal's direct `conv_2d`.** The kernel decomposed every output index with 64-bit division and built every tap's byte offset with 64-bit multiplies, both emulated on the GPU. When the output count and buffer extents fit in 32 bits the same arithmetic now runs in 32 bits. The pre-encode conv0 (1 to 256 channels) drops from 0.76 to 0.19 ms for 2.4 s of audio and from 3.2 to 0.7 ms for 9.6 s. Only Parakeet uses this op in this engine.
+6. **Copy instead of a 1x1 im2col.** The kestrel pre-encode runs its two pointwise convs through `conv_2d_f32`, whose im2col only transposes the input for a 1x1 kernel but launches one GPU thread per output pixel. A permuted `ggml_cont` produces the same bytes. Only kestrel-masked Parakeet models reach this helper.
 
-Shared code touched: `ggml/include/ggml.h` (the new hint value) and `ggml-metal-common.cpp` (the row limit when the hint is set). Every other backend compares the hint field only with `GGML_HINT_SRC0_IS_HADAMARD`, so the new value is inert there. No conformer, mel, session or Rust code changed.
+Changes 2 to 6 leave the transcripts unchanged. A build with changes 2 to 4 only matches baseline text, language and segments on all 965 parakeet-ultra clips below. All 5,644 token confidences on the 300-clip manifest are bit-identical before and after each of changes 4, 5 and 6, and adding 5 and 6 changed none of the 965 results for either model.
+
+Shared code touched: `ggml/include/ggml.h` (the new hint value), `ggml-metal-common.cpp` (the row limit when the hint is set), `ggml-metal/kernels/conv.metal` (bit-identical) and `conformer/conformer.cpp` (`conv_2d_f32`, bit-identical, Parakeet kestrel only). Every other backend compares the hint field only with `GGML_HINT_SRC0_IS_HADAMARD`, so the new value is inert there. No mel, session or Rust code changed.
 
 ## Results
 
-Other agents shared the machine, so runs of whole manifests drifted by up to 2.5x within minutes. The headline numbers therefore interleave finely: the 300-clip manifest is split into 30 chunks of 10 clips, each run with a warmup clip that is excluded, in baseline/candidate/candidate/baseline order per chunk. Each clip's latency is the mean of its two runs per build. The second pass reversed the order.
+Other agents shared the machine, so runs of whole manifests drifted by up to 2.5x within minutes. The numbers below therefore interleave finely: the 300-clip manifest is split into 30 chunks of 10 clips, each run with an excluded warmup clip, in baseline/candidate/candidate/baseline order per chunk (the second pass reversed it). Each clip's latency is the mean of its two runs per build. In the second pass the baseline matched the reference baseline report (30.42 ms median, 59.34 ms p90).
 
 | parakeet-ultra, 300 clips | Baseline | Candidate |
 | --- | ---: | ---: |
-| Median latency, pass 1 | 33.81 ms | 25.65 ms (-24.1%) |
-| p90 latency, pass 1 | 72.90 ms | 62.20 ms (-14.7%) |
-| Median latency, pass 2 | 47.49 ms | 35.64 ms (-24.9%) |
-| p90 latency, pass 2 | 85.71 ms | 73.21 ms (-14.6%) |
-| Clips faster, pass 1 / pass 2 | | 291/300, 270/300 |
-| Median encoder, pass 1 | 24.17 ms | 19.83 ms |
-| Median decoder, pass 1 | 6.14 ms | 3.29 ms |
-| Median model load, pass 1 | 69.2 ms | 60.5 ms |
+| Median latency, pass 1 | 33.28 ms | 24.31 ms (-26.9%) |
+| p90 latency, pass 1 | 82.38 ms | 54.36 ms (-34.0%) |
+| Median latency, pass 2 | 31.02 ms | 23.23 ms (-25.1%) |
+| p90 latency, pass 2 | 58.41 ms | 46.12 ms (-21.0%) |
+| Clips faster, pass 1 / pass 2 | | 288/300, 299/300 |
+| Median encoder, pass 2 | 23.17 ms | 17.69 ms |
+| Median decoder, pass 2 | 5.48 ms | 3.02 ms |
+| Median model load, pass 2 | 65.2 ms | 59.2 ms |
 
-parakeet-unified-en-0.6b, the default English route (same code, RNN-T head), with `--language en` as the app passes it: median 34.38 ms to 29.06 ms (-15.5%), p90 70.13 ms to 64.75 ms (-7.7%), faster on 288/300 clips.
+parakeet-unified-en-0.6b, the default English route (same code, RNN-T head, no kestrel masking), with `--language en` as the app passes it: median 33.79 ms to 27.35 ms (-19.1%), p90 59.75 ms to 54.90 ms (-8.1%), faster on 292/300 clips.
 
-Encoder compute by encoder length (frames are 80 ms; same build pair, `TRANSCRIBE_PERF_DEBUG=all`):
+Encoder compute by encoder length for change 1 alone (frames are 80 ms; `TRANSCRIBE_PERF_DEBUG=all`):
 
 | Frames | Baseline median | Candidate median |
 | --- | ---: | ---: |
@@ -39,24 +43,22 @@ Encoder compute by encoder length (frames are 80 ms; same build pair, `TRANSCRIB
 | 41 to 48 | 24.8 ms | 20.1 ms |
 | above 48 | unchanged | unchanged |
 
-Decoder, same 60 clips, runs taken back to back: median decode 5.94 ms to 3.05 ms; predictor 221 to 117 microseconds per emitted token; joint 132 to 85 microseconds per iteration; confidence 31.4 to 10.0 ms in total.
+Decoder on 60 clips, runs taken back to back: predictor 221 to 117 microseconds per emitted token, joint 132 to 85 microseconds per iteration, confidence 31.4 to 10.0 ms in total.
 
-Memory, 300-clip manifest with external 50 ms `proc_pid_rusage` sampling over 10 runs per build: peak physical footprint 279 to 291 MiB before, 184 to 211 MiB after. Footprint right after load fell from about 222 MiB to 127 MiB.
+Memory, 300-clip manifest with external 50 ms `proc_pid_rusage` sampling over 12 runs per build: peak physical footprint 279 to 291 MiB before, 184 to 211 MiB after. Footprint right after load fell from about 222 MiB to 127 MiB.
 
 ## Output agreement
-
-The decoder changes (2 to 4) produce identical text, language and segments on all 965 clips of an every-third-recording manifest, for both parakeet-ultra and unified-en.
-
-The encoder kernel change is not bit-exact. `mul_mm` rounds activations to f16; the MMA kernel keeps them in f32, as baseline already did for inputs of 16 frames or fewer. Results:
 
 | Set | parakeet-ultra | unified-en |
 | --- | ---: | ---: |
 | 300-clip manifest | 300/300 identical | 300/300 identical |
-| 965 clips | 958/965 identical | 962/965 identical |
+| 965 clips (every third recording) | 957/965 identical | 962/965 identical |
 
-The 10 differing clips are all about 14 to 34 frames long, mostly single-word changes on ambiguous or code-switched words. As a higher-precision reference, the F32 parakeet-ultra model ran on the CPU backend (fp32 matmuls, fp32 attention K/V). On the 7 differing parakeet-ultra clips the baseline had 5 word edits against that reference and the candidate 1. On 200 random other clips both had 6 edits. With the unified-en F32 model the 3 differing clips tied (1 edit each; on the clip that differs only in timing, the baseline matched the reference) and 200 random clips tied at 3 edits. The local recordings have no verified transcripts, so this shows agreement with a more precise computation, not WER. If exact output parity matters more than the speedup, drop commit `63e01b4`; the decoder commits do not depend on it.
+All 11 differing clips come from change 1: each one matches baseline in a build without it. They are about 14 to 34 frames long: 9 differ by one or two words, mostly ambiguous or code-switched words, and 2 only in segment timing. `mul_mm` rounds activations to f16, while the MMA kernel keeps them in f32, as baseline already did for inputs of 16 frames or fewer.
 
-Other families on the shared ggml change, baseline against candidate: Whisper large-v3-turbo and Qwen3-ASR 1.7B 60/60 identical; GigaAM v3 E2E-CTC (default Russian route) 300/300 identical, including token timestamps.
+As a higher-precision reference, the F32 models ran on the CPU backend (fp32 matmuls, fp32 attention K/V). On the 7 parakeet-ultra clips with text differences the baseline had 5 word edits against that reference and the candidate 1; on 200 random other clips both had 6. For unified-en the 3 differing clips tied (1 edit each; on the timing-only clip the baseline matched the reference) and 200 random clips tied at 3 edits. The local recordings have no verified transcripts, so this shows agreement with a more precise computation, not WER. If exact output parity matters more than the speedup, drop commit `63e01b4`; nothing after it depends on it.
+
+Other families with the final build, baseline against candidate: Whisper large-v3-turbo and Qwen3-ASR 1.7B 60/60 identical; GigaAM v3 E2E-CTC (default Russian route) 300/300 identical, including token timestamps.
 
 ## Not done
 
@@ -64,3 +66,4 @@ Other families on the shared ggml change, baseline against candidate: Whisper la
 - Session setup costs about 1.7 ms per recording: graph splitting (0.95 ms, mostly Metal's concurrency reordering) and buffer allocation. Fresh sessions per dictation repeat it.
 - The first recording compiles about 28 Metal pipelines (about 18 ms). The app preloads models off the critical path, so an opt-in warmup at preload would hide that.
 - The decoder still creates its thread pool per decode call (about 0.35 ms).
+- `tests/whisper-native/mmap.cpp` and `tests/canary-native/conformer.cpp` no longer compile against the merged 0.4.2 engine (`transcribe-weights-mmap.h` and `rel_shift_view` are gone); this predates these changes.
