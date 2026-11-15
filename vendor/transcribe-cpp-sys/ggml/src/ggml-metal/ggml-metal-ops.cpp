@@ -3145,6 +3145,23 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
     return op->src[1]->ne[1] % OP_FLASH_ATTN_EXT_TENSOR_NCPSG == 0;
 }
 
+// queries per threadgroup of the half8x8 kernel. Plain F32 K/V attention over many queries (encoders)
+// holds several 8-query blocks per threadgroup, so each K/V tile loaded is reused across them. Every
+// 8x8 tile keeps the single-block accumulation order, so the results are identical.
+static int ggml_metal_op_flash_attn_ext_nqptg(const ggml_tensor * op, bool use_kv_f16) {
+    const bool plain = op->src[3] == nullptr && op->src[4] == nullptr &&
+                       ggml_get_op_params_f32(op, 1) == 0.0f && ggml_get_op_params_f32(op, 2) == 0.0f;
+
+    if (!plain || use_kv_f16 || op->src[1]->type != GGML_TYPE_F32 || op->src[2]->type != GGML_TYPE_F32 ||
+        op->src[1]->ne[0] != 64 || op->src[2]->ne[0] != 64) {
+        return OP_FLASH_ATTN_EXT_NQPSG;
+    }
+
+    const int64_t ne01 = op->src[0]->ne[1];
+
+    return ne01 >= 256 ? 32 : ne01 >= 64 ? 16 : OP_FLASH_ATTN_EXT_NQPSG;
+}
+
 // returns the n_kv_max hint if the sparse path is available for this op, or 0 otherwise
 // the mask (src[3]) remains the single source of truth: finite entries are the valid KV positions,
 // n_kv_max is only an upper bound on their number per mask row, used to size the index lists
@@ -3677,7 +3694,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02, ne03, 32, nsg, 1);
     } else if (!use_sparse && !ggml_metal_op_flash_attn_ext_use_vec(op)) {
         // half8x8 kernel
-        const int nqptg = OP_FLASH_ATTN_EXT_NQPSG; // queries per threadgroup
+        const int nqptg = ggml_metal_op_flash_attn_ext_nqptg(op, use_kv_f16); // queries per threadgroup
         const int ncpsg = OP_FLASH_ATTN_EXT_NCPSG; // cache values per simdgroup
 
         GGML_ASSERT(nqptg <= 32);
@@ -3814,7 +3831,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.logit_softcap =*/ logit_softcap,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg, use_kv_f16, ns10, ns20);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg, use_kv_f16, ns10, ns20, nqptg);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);

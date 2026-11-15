@@ -1891,7 +1891,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         int32_t nsg,
         bool    use_kv_f16,
         int32_t ns10,
-        int32_t ns20) {
+        int32_t ns20,
+        int32_t nqptg) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
@@ -1905,11 +1906,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     // do bounds checks for the mask?
     const bool bc_mask = op->src[3] && (op->src[3]->ne[1] % 8 != 0);
 
-    snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d",
+    char q_suffix[16] = "";
+    if (nqptg != OP_FLASH_ATTN_EXT_NQPSG) {
+        snprintf(q_suffix, sizeof(q_suffix), "_q%d", nqptg);
+    }
+
+    snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d%s",
             "flash_attn_ext",
             type,
             dk,
-            dv);
+            dv,
+            q_suffix);
 
     snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d",
             base,

@@ -88,6 +88,11 @@ void kernel_flash_attn_ext_impl(
 
     constexpr short NW  = N_SIMDWIDTH;
     constexpr short NQ  = Q/NSG;
+    constexpr short QB  = Q/8; // 8-row query blocks; each 8x8 tile keeps the Q == 8 accumulation order
+
+    static_assert(Q % 8 == 0, "");
+    static_assert(Q == 8 || (is_same<kd4x4_t, k4x4_t>::value && is_same<vd4x4_t, v4x4_t>::value),
+            "multiple query blocks need K/V read directly from device memory");
     constexpr short SH  = 2*C; // shared memory per simdgroup (s_t == float)
 
     constexpr short TS = 2*SH;
@@ -166,6 +171,20 @@ void kernel_flash_attn_ext_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float S[NQ] = { [0 ... NQ-1] = 0.0f };
+
+    // with several query blocks, O stays in registers and the per-row softmax rescale goes
+    // through shared memory; a single block keeps O in shared memory
+    constexpr short NO = PV8/NSG;
+
+    threadgroup float * sms = (threadgroup float *) (shmem_f16 + Q*DK);
+
+    o8x8_t lo[QB][NO];
+
+    FOR_UNROLL (short qb = 0; qb < QB; ++qb) {
+        FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
+            lo[qb][ii] = make_filled_simdgroup_matrix<o_t, 8>((o_t) 0.0f);
+        }
+    }
 
     {
         float M[NQ] = { [0 ... NQ-1] = -FLT_MAX/2 };
@@ -300,7 +319,11 @@ void kernel_flash_attn_ext_impl(
                 constexpr short NC = (C/8)/NSG;
 
                 FOR_UNROLL (short cc = 0; cc < NC; ++cc) {
-                    qk8x8_t mqk = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
+                    qk8x8_t mqk[QB];
+
+                    FOR_UNROLL (short qb = 0; qb < QB; ++qb) {
+                        mqk[qb] = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
+                    }
 
                     if (DK % 16 != 0) {
                         k8x8_t mk;
@@ -310,11 +333,14 @@ void kernel_flash_attn_ext_impl(
                             simdgroup_barrier(mem_flags::mem_none);
 
                             simdgroup_load(mk, pk + 8*i, NS10, 0, true);
-                            simdgroup_load(mq, pq + 8*i, DK);
 
-                            simdgroup_barrier(mem_flags::mem_none);
+                            FOR_UNROLL (short qb = 0; qb < QB; ++qb) {
+                                simdgroup_load(mq, pq + 8*qb*DK + 8*i, DK);
 
-                            simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+                                simdgroup_barrier(mem_flags::mem_none);
+
+                                simdgroup_multiply_accumulate(mqk[qb], mq, mk, mqk[qb]);
+                            }
                         }
                     } else {
                         k8x8_t mk[2];
@@ -325,20 +351,24 @@ void kernel_flash_attn_ext_impl(
                         for (short i = 0; i < DK8/2; ++i) {
                             simdgroup_barrier(mem_flags::mem_none);
 
-                            simdgroup_load(mq[0], pq + 0*8 + 16*i, DK);
-                            simdgroup_load(mq[1], pq + 1*8 + 16*i, DK);
-
                             simdgroup_load(mk[0], pk + 0*8 + 16*i, NS10, 0, true);
                             simdgroup_load(mk[1], pk + 1*8 + 16*i, NS10, 0, true);
 
-                            simdgroup_barrier(mem_flags::mem_none);
+                            FOR_UNROLL (short qb = 0; qb < QB; ++qb) {
+                                simdgroup_load(mq[0], pq + 8*qb*DK + 0*8 + 16*i, DK);
+                                simdgroup_load(mq[1], pq + 8*qb*DK + 1*8 + 16*i, DK);
 
-                            simdgroup_multiply_accumulate(mqk, mq[0], mk[0], mqk);
-                            simdgroup_multiply_accumulate(mqk, mq[1], mk[1], mqk);
+                                simdgroup_barrier(mem_flags::mem_none);
+
+                                simdgroup_multiply_accumulate(mqk[qb], mq[0], mk[0], mqk[qb]);
+                                simdgroup_multiply_accumulate(mqk[qb], mq[1], mk[1], mqk[qb]);
+                            }
                         }
                     }
 
-                    simdgroup_store(mqk, ps, SH, 0, false);
+                    FOR_UNROLL (short qb = 0; qb < QB; ++qb) {
+                        simdgroup_store(mqk[qb], ps + 8*qb*SH, SH, 0, false);
+                    }
 
                     pk += 8*(NSG*NS10);
                     ps += 8*(NSG);
@@ -440,7 +470,11 @@ void kernel_flash_attn_ext_impl(
                 // the P matrix from the paper (Q rows, C columns)
                 ss2[j*SH/2 + tiisg] = vs2;
 
-                if (DV4 % NW == 0) {
+                if (QB > 1) {
+                    if (tiisg == 0) {
+                        sms[j] = ms;
+                    }
+                } else if (DV4 % NW == 0) {
                     FOR_UNROLL (short ii = 0; ii < DV4/NW; ++ii) {
                         const short i = ii*NW + tiisg;
 
@@ -461,15 +495,22 @@ void kernel_flash_attn_ext_impl(
                 if (is_same<vd4x4_t, v4x4_t>::value) {
                     static_assert(PV8 % NSG == 0, "");
 
-                    constexpr short NO = PV8/NSG;
+                    if (QB > 1) {
+                        // row of this lane's two elements in an 8x8 simdgroup matrix
+                        const short fm = ((tiisg/4) & 4) + ((tiisg/2) % 4);
 
-                    o8x8_t lo[NO];
+                        FOR_UNROLL (short qb = 0; qb < QB; ++qb) {
+                            const float ms = sms[8*qb + fm];
 
-                    {
+                            FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
+                                lo[qb][ii].thread_elements() *= ms;
+                            }
+                        }
+                    } else {
                         auto sot = so + 8*sgitg;
 
                         FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
-                            simdgroup_load(lo[ii], sot, PV, 0, false);
+                            simdgroup_load(lo[0][ii], sot, PV, 0, false);
 
                             sot += 8*NSG;
                         }
@@ -482,17 +523,19 @@ void kernel_flash_attn_ext_impl(
 
                         if (DV <= 64) {
                             FOR_UNROLL (short cc = 0; cc < C/8; ++cc) {
-                                s8x8_t vs;
-                                simdgroup_load(vs, ss + 8*cc, SH, 0, false);
+                                s8x8_t vs[QB];
 
-                                FOR_UNROLL (short ii = 0; ii < NO/2; ++ii) {
-                                    v8x8_t mv[2];
+                                FOR_UNROLL (short qb = 0; qb < QB; ++qb) {
+                                    simdgroup_load(vs[qb], ss + 8*qb*SH + 8*cc, SH, 0, false);
+                                }
 
-                                    simdgroup_load(mv[0], pv + 0*NSG + 16*ii*NSG, NS20, 0, false);
-                                    simdgroup_load(mv[1], pv + 8*NSG + 16*ii*NSG, NS20, 0, false);
+                                FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
+                                    v8x8_t mv;
+                                    simdgroup_load(mv, pv + 8*NSG*ii, NS20, 0, false);
 
-                                    simdgroup_multiply_accumulate(lo[2*ii + 0], vs, mv[0], lo[2*ii + 0]);
-                                    simdgroup_multiply_accumulate(lo[2*ii + 1], vs, mv[1], lo[2*ii + 1]);
+                                    FOR_UNROLL (short qb = 0; qb < QB; ++qb) {
+                                        simdgroup_multiply_accumulate(lo[qb][ii], vs[qb], mv, lo[qb][ii]);
+                                    }
                                 }
 
                                 pv  += 8*NS20;
@@ -501,11 +544,6 @@ void kernel_flash_attn_ext_impl(
                             constexpr short NC = (C/8)/2;
 
                             FOR_UNROLL (short cc = 0; cc < NC; ++cc) {
-                                s8x8_t vs[2];
-
-                                simdgroup_load(vs[0], ss + 16*cc + 0, SH, 0, false);
-                                simdgroup_load(vs[1], ss + 16*cc + 8, SH, 0, false);
-
                                 FOR_UNROLL (short ii = 0; ii < NO/2; ++ii) {
                                     v8x8_t mv[4];
 
@@ -514,10 +552,17 @@ void kernel_flash_attn_ext_impl(
                                     simdgroup_load(mv[2], pv + 0*NSG + 16*ii*NSG + 1*8*NS20, NS20, 0, false);
                                     simdgroup_load(mv[3], pv + 8*NSG + 16*ii*NSG + 1*8*NS20, NS20, 0, false);
 
-                                    simdgroup_multiply_accumulate(lo[2*ii + 0], vs[0], mv[0], lo[2*ii + 0]);
-                                    simdgroup_multiply_accumulate(lo[2*ii + 1], vs[0], mv[1], lo[2*ii + 1]);
-                                    simdgroup_multiply_accumulate(lo[2*ii + 0], vs[1], mv[2], lo[2*ii + 0]);
-                                    simdgroup_multiply_accumulate(lo[2*ii + 1], vs[1], mv[3], lo[2*ii + 1]);
+                                    FOR_UNROLL (short qb = 0; qb < QB; ++qb) {
+                                        s8x8_t vs[2];
+
+                                        simdgroup_load(vs[0], ss + 8*qb*SH + 16*cc + 0, SH, 0, false);
+                                        simdgroup_load(vs[1], ss + 8*qb*SH + 16*cc + 8, SH, 0, false);
+
+                                        simdgroup_multiply_accumulate(lo[qb][2*ii + 0], vs[0], mv[0], lo[qb][2*ii + 0]);
+                                        simdgroup_multiply_accumulate(lo[qb][2*ii + 1], vs[0], mv[1], lo[qb][2*ii + 1]);
+                                        simdgroup_multiply_accumulate(lo[qb][2*ii + 0], vs[1], mv[2], lo[qb][2*ii + 0]);
+                                        simdgroup_multiply_accumulate(lo[qb][2*ii + 1], vs[1], mv[3], lo[qb][2*ii + 1]);
+                                    }
                                 }
 
                                 pv  += 2*8*NS20;
@@ -525,11 +570,11 @@ void kernel_flash_attn_ext_impl(
                         }
                     }
 
-                    {
+                    if (QB == 1) {
                         auto sot = so + 8*sgitg;
 
                         FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
-                            simdgroup_store(lo[ii], sot, PV, 0, false);
+                            simdgroup_store(lo[0][ii], sot, PV, 0, false);
 
                             sot += 8*NSG;
                         }
@@ -599,6 +644,20 @@ void kernel_flash_attn_ext_impl(
                             }
                         }
                     }
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (QB > 1) {
+            FOR_UNROLL (short qb = 0; qb < QB; ++qb) {
+                auto sot = so + 8*qb*PV + 8*sgitg;
+
+                FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
+                    simdgroup_store(lo[qb][ii], sot, PV, 0, false);
+
+                    sot += 8*NSG;
                 }
             }
 
