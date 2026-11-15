@@ -116,8 +116,13 @@ ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * x) {
 // f32 Conv2D (see conformer.h).
 ggml_tensor *
 conv_2d_f32(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b, int s0, int s1, int p0, int p1, int d0, int d1) {
-    ggml_tensor * im2col = ggml_im2col(ctx, a, b, s0, s1, p0, p1, d0, d1, /*is_2D=*/true,
-                                       GGML_TYPE_F32);  // [N, OH, OW, IC * KH * KW]
+    // A 1x1 unstrided, unpadded im2col is a transposing copy of b into
+    // [IC, W, H, N]; ggml_cont builds the same bytes with far fewer GPU
+    // threadgroups (Metal's im2col runs one thread per output pixel here).
+    const bool pointwise = a->ne[0] == 1 && a->ne[1] == 1 && s0 == 1 && s1 == 1 && p0 == 0 && p1 == 0;
+    ggml_tensor * im2col = pointwise ? ggml_cont(ctx, ggml_permute(ctx, b, 1, 2, 0, 3)) :
+                                       ggml_im2col(ctx, a, b, s0, s1, p0, p1, d0, d1, /*is_2D=*/true,
+                                                   GGML_TYPE_F32);  // [N, OH, OW, IC * KH * KW]
     ggml_tensor * result =
         ggml_mul_mat(ctx, ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
                      ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1] * a->ne[2], a->ne[3]));
