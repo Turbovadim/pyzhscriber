@@ -1,8 +1,7 @@
 // Small macOS checks for immutable weight mappings and copied fallback.
 // Run separately with: cpu | metal-shared | metal-private
-#include "transcribe-weights-mmap.h"
+#include "transcribe-mmap.h"
 
-#include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 #include "ggml-metal.h"
@@ -24,8 +23,7 @@
 #include <string>
 #include <vector>
 
-using transcribe::load_common::WeightMapping;
-using transcribe::load_common::try_map_weights;
+using transcribe::load_common::WeightStorage;
 
 namespace {
 void require(bool condition, const char * message) {
@@ -116,9 +114,10 @@ struct Fixture {
     }
 };
 
-void check_unbound(ggml_context * context) {
+void check_mapping(ggml_context * context, const WeightStorage & storage, bool mapped) {
     for (auto * tensor = ggml_get_first_tensor(context); tensor; tensor = ggml_get_next_tensor(context, tensor)) {
-        require(tensor->buffer == nullptr && tensor->data == nullptr, "failure left a tensor bound");
+        require(tensor->buffer && tensor->data, "weight allocation left a tensor unbound");
+        require(storage.is_mapped(tensor) == mapped, "incorrect mapped/copied weight policy");
     }
 }
 
@@ -155,20 +154,24 @@ void check_cpu_promotion(ggml_context * context, ggml_backend_t backend) {
     }
 }
 
-void rejected_then_copy(Fixture & fixture, ggml_backend_t backend, bool stream_ok, bool include_encoder = false) {
+void check_load(Fixture & fixture, const transcribe::BackendPlan & plan, bool stream_ok,
+                bool mapped, bool include_encoder = false,
+                const transcribe_model_load_params * params = nullptr) {
     auto context = fixture.tensors(include_encoder);
-    ggml_backend_buffer_t raw = nullptr;
-    std::unique_ptr<WeightMapping> mapping;
-    require(!try_map_weights(fixture.path, fixture.catalog.get(), context.get(), backend, raw, mapping),
-            "unsafe fixture accepted");
-    require(!raw && !mapping, "failure published outputs");
-    check_unbound(context.get());
-    Buffer buffer(ggml_backend_alloc_ctx_tensors(context.get(), backend), transcribe::safe_buffer_free);
-    require(buffer != nullptr, "copied fallback allocation failed");
-    auto status = transcribe::load_common::stream_tensor_data(fixture.path, fixture.catalog.get(), context.get(),
-                                                             "mmap-test fallback");
-    require(status == (stream_ok ? TRANSCRIBE_OK : TRANSCRIBE_ERR_GGUF), "copied fallback status changed");
-    if (stream_ok) check_bytes(context.get(), fixture);
+    WeightStorage storage;
+    const auto status = transcribe::load_common::load_weights(
+        fixture.path, fixture.catalog.get(), context.get(), plan, params, "mmap-test", storage);
+    require(status == (stream_ok ? TRANSCRIBE_OK : TRANSCRIBE_ERR_GGUF), "weight load status changed");
+    if (stream_ok) {
+        check_mapping(context.get(), storage, mapped);
+        if (!mapped) {
+            const bool shared = ggml_backend_metal_buffer_type_is_shared(
+                ggml_backend_get_default_buffer_type(plan.primary));
+            require(ggml_backend_metal_buffer_is_shared(ggml_get_first_tensor(context.get())->buffer) == shared,
+                    "copied weights did not use the backend's default storage");
+        }
+        check_bytes(context.get(), fixture);
+    }
 }
 
 void run(const std::string & mode) {
@@ -184,13 +187,20 @@ void run(const std::string & mode) {
     require(!ggml_backend_metal_buffer_type_is_shared(nullptr), "null buffer type reports shared");
     require(ggml_backend_metal_buffer_type_is_shared(ggml_backend_get_default_buffer_type(backend.get())) == shared,
             "incorrect shared buffer type predicate");
+    transcribe::BackendPlan plan;
+    plan.primary = backend.get();
+    plan.primary_kind = metal ? transcribe::BackendKind::Metal : transcribe::BackendKind::Cpu;
 
     if (mode == "metal-private") {
         Fixture fixture;
-        rejected_then_copy(fixture, backend.get(), true);
-        rejected_then_copy(fixture, backend.get(), true, true);
-        printf("PASS metal-private: mapped path rejected, exact copied fallback bytes\n");
-        return;
+        transcribe_model_load_params params{};
+        transcribe_model_load_params_init(&params);
+        params.no_mmap = true;
+        // Upstream can wrap a mapping in shared Metal storage even when the
+        // default allocation is private. Explicitly disable mmap to exercise
+        // private copied storage; backend refusal below tests its fallback.
+        check_load(fixture, plan, true, false, false, &params);
+        check_load(fixture, plan, true, false, true, &params);
     }
     {
         Fixture fixture;
@@ -198,29 +208,29 @@ void run(const std::string & mode) {
         auto device = ggml_backend_get_device(backend.get());
         auto original = device->iface.buffer_from_host_ptr;
         device->iface.buffer_from_host_ptr = refuse_mapping;
-        ggml_backend_buffer_t raw = nullptr;
-        std::unique_ptr<WeightMapping> mapping;
-        const bool accepted = try_map_weights(fixture.path, fixture.catalog.get(), context.get(),
-                                                       backend.get(), raw, mapping);
+        WeightStorage storage;
+        const auto status = transcribe::load_common::load_weights(
+            fixture.path, fixture.catalog.get(), context.get(), plan, nullptr, "mmap-test refusal", storage);
         device->iface.buffer_from_host_ptr = original;
-        require(!accepted && !raw && !mapping, "backend refusal published outputs");
-        require(refused_mapping && protection_at(refused_mapping) == -1, "backend refusal leaked mapping");
-        check_unbound(context.get());
+        require(status == TRANSCRIBE_OK, "backend refusal did not fall back to copying");
+        // Copied-buffer allocation can reuse the unmapped address. It must
+        // no longer refer to the read-only file mapping in either case.
+        require(refused_mapping && protection_at(refused_mapping) != VM_PROT_READ,
+                "backend refusal retained the read-only mapping");
+        check_mapping(context.get(), storage, false);
+        check_bytes(context.get(), fixture);
     }
     for (const bool include_encoder : {false, true}) {
         Fixture fixture;
         auto context = fixture.tensors(include_encoder);
-        ggml_backend_buffer_t raw = nullptr;
-        std::unique_ptr<WeightMapping> mapping;
-        require(try_map_weights(fixture.path, fixture.catalog.get(), context.get(), backend.get(), raw,
-                                        mapping), "valid decoder mapping failed");
-        Buffer buffer(raw, transcribe::safe_buffer_free);
-        require(mapping && buffer, "mapping success omitted ownership");
-        require(protection_at(mapping->base) == VM_PROT_READ, "mapping is not read-only");
-        if (!include_encoder) {
-            require(mapping->size < std::filesystem::file_size(fixture.path), "decoder mapping retained encoder pages");
-        }
-        require(ggml_backend_metal_buffer_is_shared(buffer.get()) == shared, "wrong mapped buffer interface");
+        WeightStorage storage;
+        require(transcribe::load_common::load_weights(fixture.path, fixture.catalog.get(), context.get(), plan,
+                    nullptr, "mmap-test", storage) == TRANSCRIBE_OK, "valid mapping failed");
+        check_mapping(context.get(), storage, true);
+        auto * first = ggml_get_first_tensor(context.get());
+        void * address = first->data;
+        require(protection_at(address) == VM_PROT_READ, "mapping is not read-only");
+        require(ggml_backend_metal_buffer_is_shared(first->buffer) == metal, "wrong mapped buffer interface");
         check_bytes(context.get(), fixture);
         if (!metal) {
             check_cpu_promotion(context.get(), backend.get());
@@ -228,28 +238,44 @@ void run(const std::string & mode) {
         }
         require(unlink(fixture.path.c_str()) == 0, "fixture unlink failed");
         check_bytes(context.get(), fixture);
-        auto * first = ggml_get_first_tensor(context.get());
-        const auto * original = ggml_get_tensor(fixture.source.get(), first->name);
-        buffer.reset();
-        require(std::memcmp(first->data, original->data, ggml_nbytes(first)) == 0,
-                "buffer release invalidated externally owned mapping");
-        void * address = mapping->base;
-        mapping.reset();
+        context.reset();
+        require(protection_at(address) == VM_PROT_READ, "tensor context release invalidated mapping");
+        storage.reset();
         require(protection_at(address) == -1, "mapping owner did not unmap");
+        storage.reset();
+    }
+    {
+        Fixture fixture;
+        transcribe::MappedFile file;
+        std::string why;
+        require(file.open(fixture.path, &why), "standalone mapping failed");
+        require(file.size() == std::filesystem::file_size(fixture.path), "mapping does not cover the whole file");
+        void * address = file.addr();
+        Buffer buffer(ggml_backend_dev_buffer_from_host_ptr(ggml_backend_get_device(backend.get()),
+            address, file.size(), 32768 * sizeof(float)), transcribe::safe_buffer_free);
+        require(buffer != nullptr, "standalone mapping wrap failed");
+        require(unlink(fixture.path.c_str()) == 0, "standalone fixture unlink failed");
+        buffer.reset();
+        require(protection_at(address) == VM_PROT_READ, "buffer release invalidated externally owned mapping");
+        require(std::memcmp(address, "GGUF", 4) == 0, "unlinked mapping bytes changed");
+        file.reset();
+        require(!file.addr() && file.size() == 0 && protection_at(address) == -1,
+                "standalone mapping owner did not unmap");
     }
     {
         Fixture fixture;
         auto context = fixture.tensors();
         ggml_set_name(ggml_get_first_tensor(context.get()), "missing.weight");
-        ggml_backend_buffer_t raw = nullptr;
-        std::unique_ptr<WeightMapping> mapping;
-        require(!try_map_weights(fixture.path, fixture.catalog.get(), context.get(), backend.get(), raw,
-                                         mapping), "unknown weight accepted");
-        check_unbound(context.get());
+        WeightStorage storage;
+        require(transcribe::load_common::load_weights(fixture.path, fixture.catalog.get(), context.get(), plan,
+                    nullptr, "mmap-test unknown", storage) == TRANSCRIBE_ERR_GGUF, "unknown weight accepted");
+        require(!storage.is_mapped(ggml_get_first_tensor(context.get())), "unknown weight was mapped");
     }
     {
         Fixture interleaved(true);
-        rejected_then_copy(interleaved, backend.get(), true);
+        // Upstream maps tensors independently, so interleaved encoder weights
+        // no longer prevent mapping a decoder-only context.
+        check_load(interleaved, plan, true, true);
     }
     {
         Fixture truncated;
@@ -257,16 +283,16 @@ void run(const std::string & mode) {
         const size_t final_end = gguf_get_data_offset(truncated.catalog.get()) +
             gguf_get_tensor_offset(truncated.catalog.get(), id) + gguf_get_tensor_size(truncated.catalog.get(), id);
         std::filesystem::resize_file(truncated.path, final_end - 1);
-        rejected_then_copy(truncated, backend.get(), false);
+        check_load(truncated, plan, false, false);
     }
     {
         Fixture missing_payload;
         std::filesystem::resize_file(missing_payload.path, gguf_get_data_offset(missing_payload.catalog.get()));
-        rejected_then_copy(missing_payload, backend.get(), false);
+        check_load(missing_payload, plan, false, false);
     }
     printf("PASS %s: exact F32/F16/Q8_0/Q5_K/Q6_K bytes, separate CPU F32 promotion, "
-           "decoder and full spans, unlink/buffer/unmap lifetimes, "
-           "backend-refusal cleanup, unknown-weight/interleaved rejection, "
+           "decoder-only and full contexts, unlink/context/unmap lifetimes, "
+           "backend-refusal cleanup, unknown-weight rejection, interleaved mapping, "
            "truncated/out-of-file rejection and copied fallback\n", mode.c_str());
 }
 }  // namespace

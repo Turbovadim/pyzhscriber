@@ -1,4 +1,4 @@
-// Compare Conformer views and Metal depthwise layouts with the former graphs.
+// Compare Conformer shifts, head strides and Metal depthwise layouts.
 // Run separately with: cpu | metal-shared | metal-private
 #include "conformer/conformer.h"
 
@@ -28,21 +28,42 @@ void require(bool condition, const std::string & message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-// Keep the old operations here so the reference stays independent of the helper.
-ggml_tensor * old_shift(ggml_context * ctx, ggml_tensor * input, int64_t n_kv) {
-    const int64_t positions = input->ne[0];
-    const int64_t queries = input->ne[1];
-    const int64_t heads = input->ne[2];
-    const int64_t batch = input->ne[3];
-    auto * zeros = ggml_fill(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, queries, heads, batch), 0.0f);
-    auto * shifted = ggml_concat(ctx, zeros, input, 0);
-    shifted = ggml_reshape_4d(ctx, shifted, queries, positions + 1, heads, batch);
-    shifted = ggml_view_4d(ctx, shifted, queries, positions, heads, batch,
-                           shifted->nb[1], shifted->nb[2], shifted->nb[3], shifted->nb[1]);
-    shifted = ggml_cont(ctx, shifted);
-    shifted = ggml_reshape_4d(ctx, shifted, positions, queries, heads, batch);
-    return ggml_view_4d(ctx, shifted, n_kv, queries, heads, batch,
-                        shifted->nb[1], shifted->nb[2], shifted->nb[3], 0);
+// Obtain the encoder's actual shift policy from its manual-attention graph.
+// Rebind that view to fixture scores to test shifting independently of the
+// projections. rel_shift remains the materialized implementation to compare.
+ggml_tensor * encoder_shift(ggml_context * ctx, ggml_tensor * input, int64_t keys) {
+    const auto queries = input->ne[1];
+    const auto heads = input->ne[2];
+    const auto batch = input->ne[3];
+    auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, heads, queries, batch);
+    auto * kv = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, heads, keys, batch);
+    auto * positions = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, input->ne[0], heads, 1);
+    transcribe::conformer::BlockView block{};
+    block.attn_q_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, heads, heads);
+    block.attn_out_w = block.attn_q_w;
+    block.attn_pos_u = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, heads, 1, 1);
+    block.attn_pos_v = block.attn_pos_u;
+    transcribe::conformer::BlockParams params{};
+    params.d_model = static_cast<int>(heads);
+    params.n_head = static_cast<int>(heads);
+    params.kv_type = GGML_TYPE_F32;
+    params.use_flash = false;
+    params.streaming_pos_proj_in = positions;
+    auto * output = transcribe::conformer::rel_pos_mhsa(ctx, x, nullptr, block, params, nullptr, kv, kv);
+    require(output != nullptr, "encoder attention graph missing");
+    auto * graph = ggml_new_graph_custom(ctx, 128, false);
+    ggml_build_forward_expand(graph, output);
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * view = ggml_graph_node(graph, i);
+        if (view->op != GGML_OP_VIEW || view->src[0]->op != GGML_OP_MUL_MAT ||
+            view->src[0]->src[0] != positions) continue;
+        require(view->ne[0] == keys && view->ne[1] == queries &&
+                    view->ne[2] == heads && view->ne[3] == batch,
+                "encoder shift shape changed");
+        return ggml_view_4d(ctx, input, keys, queries, heads, batch,
+                            view->nb[1], view->nb[2], view->nb[3], view->view_offs);
+    }
+    throw std::runtime_error("encoder relative-score view missing");
 }
 
 std::vector<float> read_tensor(ggml_tensor * tensor) {
@@ -101,23 +122,22 @@ void check_shape(ggml_backend_t backend, ggml_backend_t cpu_fallback,
     ggml_set_input(input);
     ggml_set_input(addend);
 
-    auto * old_view = old_shift(context.get(), input, keys);
-    auto * new_view = transcribe::conformer::rel_shift_view(context.get(), input, keys);
-    require(new_view != nullptr, label + ": cropped view missing");
-    require(new_view->op == GGML_OP_VIEW && new_view->view_src == input,
-            label + ": cropped result does not directly view the original scores");
-    require(ggml_are_same_shape(old_view, new_view) && ggml_is_contiguous_rows(new_view),
+    auto * shifted = transcribe::conformer::rel_shift(context.get(), input);
+    auto * materialized = ggml_view_4d(context.get(), shifted, keys, queries, heads, batch,
+                                       shifted->nb[1], shifted->nb[2], shifted->nb[3], 0);
+    auto * encoder_view = encoder_shift(context.get(), input, keys);
+    require(ggml_are_same_shape(materialized, encoder_view) && ggml_is_contiguous_rows(encoder_view),
             label + ": cropped shape or contiguous-row contract changed");
 
     // CONT is required by the flash path. ADD reads the strided view directly
     // in manual attention, with both operand orders checked here.
     std::array<ggml_tensor *, 6> outputs = {
-        ggml_cont(context.get(), old_view),
-        ggml_cont(context.get(), new_view),
-        ggml_add(context.get(), addend, old_view),
-        ggml_add(context.get(), addend, new_view),
-        ggml_add(context.get(), old_view, addend),
-        ggml_add(context.get(), new_view, addend),
+        ggml_cont(context.get(), materialized),
+        ggml_cont(context.get(), encoder_view),
+        ggml_add(context.get(), addend, materialized),
+        ggml_add(context.get(), addend, encoder_view),
+        ggml_add(context.get(), materialized, addend),
+        ggml_add(context.get(), encoder_view, addend),
     };
     auto * graph = ggml_new_graph_custom(context.get(), 128, false);
     for (auto * output : outputs) {

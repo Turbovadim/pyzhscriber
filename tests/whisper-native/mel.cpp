@@ -123,7 +123,7 @@ bool compare_frame_major_padding() {
         const auto before = mel_baseline_compute(baseline.get(), padded.data(), padded.size(), &expected,
                                                  &expected_mels, &expected_frames, 8);
         const auto after = candidate.compute(item.pcm.data(), item.pcm.size(), actual, actual_mels, actual_frames,
-                                              8, transcribe::MelLayout::FrameMajor, item.min_samples);
+                                              8, 0, transcribe::MelLayout::FrameMajor, item.min_samples);
         if (before != TRANSCRIBE_OK || after != before || expected_mels != actual_mels ||
             expected_frames != actual_frames || expected.size() != actual.size()) {
             std::fprintf(stderr, "FAIL frame_major_%s: status or dimensions differ\n", item.name);
@@ -148,7 +148,7 @@ bool compare_frame_major_padding() {
         const auto before = mel_baseline_compute(baseline.get(), aliased.data() + offset, 4096, &expected,
                                                  &expected_mels, &expected_frames, 8);
         const auto after = candidate.compute(aliased.data() + offset, 4096, aliased, actual_mels, actual_frames,
-                                              8, transcribe::MelLayout::FrameMajor);
+                                              8, 0, transcribe::MelLayout::FrameMajor);
         if (before != TRANSCRIBE_OK || after != before || expected_mels != actual_mels ||
             expected_frames != actual_frames || expected.size() != aliased.size()) return false;
         for (int t = 0; t < actual_frames; ++t) {
@@ -169,7 +169,7 @@ bool compare_frame_major_padding() {
     const auto saved_output = actual;
     const int saved_mels = actual_mels, saved_frames = actual_frames;
     if (transcribe::MelFrontend(no_pad).compute(one_frame.data(), one_frame.size(), actual, actual_mels, actual_frames,
-                                               8, transcribe::MelLayout::FrameMajor) != TRANSCRIBE_ERR_INVALID_ARG ||
+                                               8, 0, transcribe::MelLayout::FrameMajor) != TRANSCRIBE_ERR_INVALID_ARG ||
         actual.size() != saved_output.size() || actual_mels != saved_mels || actual_frames != saved_frames ||
         std::memcmp(actual.data(), saved_output.data(), actual.size() * sizeof(float))) {
         std::fprintf(stderr, "FAIL frame_major_no_output_frames: error changed existing output\n");
@@ -229,7 +229,7 @@ bool compare_pow2_frontend() {
                     const auto before = mel_baseline_compute(baseline.get(), padded.data(), padded.size(), &expected,
                                                              &expected_mels, &expected_frames, threads);
                     const auto after = candidate.compute(item.pcm.data(), item.pcm.size(), actual, actual_mels,
-                                                          actual_frames, threads, layout, item.min_samples);
+                                                          actual_frames, threads, 0, layout, item.min_samples);
                     if (before != after || !matches()) {
                         std::fprintf(stderr, "FAIL pow2_sequence pad=%s emphasis=%g layout=%d case=%zu\n",
                                      padding, emphasis, static_cast<int>(layout), index);
@@ -244,7 +244,7 @@ bool compare_pow2_frontend() {
                         const auto before = mel_baseline_compute(baseline.get(), actual.data() + offset, length,
                                                                  &expected, &expected_mels, &expected_frames, 4);
                         const auto after = candidate.compute(actual.data() + offset, length, actual, actual_mels,
-                                                              actual_frames, 4, layout);
+                                                              actual_frames, 4, 0, layout);
                         if (before != TRANSCRIBE_OK || before != after || !matches()) {
                             std::fprintf(stderr, "FAIL pow2_alias pad=%s emphasis=%g layout=%d length=%zu offset=%zu\n",
                                          padding, emphasis, static_cast<int>(layout), length, offset);
