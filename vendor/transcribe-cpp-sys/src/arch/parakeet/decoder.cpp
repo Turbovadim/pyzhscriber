@@ -1162,6 +1162,71 @@ float token_confidence(const float * token_logits, int n_token_classes, std::vec
     return static_cast<float>(1.0 - entropy / max_entropy);
 }
 
+// Confidences of emitted TDT tokens, computed in batches on the decoder
+// pool instead of serially on the decode thread. Each value is
+// token_confidence() of that token's logits, exactly as before.
+class PendingConfidence {
+  public:
+    PendingConfidence(ggml_backend_t backend, int n_classes) : backend_(backend), n_classes_(n_classes) {}
+
+    // Queue tokens[index].p; computes a full batch right away so at most
+    // kBatch logit rows are held.
+    bool add(const float * token_logits, size_t index, std::vector<TdtToken> & tokens) {
+        logits_.insert(logits_.end(), token_logits, token_logits + n_classes_);
+        index_.push_back(index);
+        return index_.size() < kBatch || flush(tokens);
+    }
+
+    bool flush(std::vector<TdtToken> & tokens) {
+        if (index_.empty()) {
+            return true;
+        }
+        ggml_init_params ip{};
+        ip.mem_size        = ggml_tensor_overhead() * 2 + ggml_graph_overhead();
+        ip.no_alloc        = true;
+        ggml_context * ctx = ggml_init(ip);
+        if (ctx == nullptr) {
+            return false;
+        }
+        ggml_tensor * p = ggml_custom_4d(ctx, GGML_TYPE_F32, static_cast<int64_t>(index_.size()), 1, 1, 1, nullptr, 0,
+                                         compute, GGML_N_TASKS_MAX, this);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend_);
+        ggml_cgraph *         gf  = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, p);
+        const bool ok = buf != nullptr && ggml_backend_graph_compute(backend_, gf) == GGML_STATUS_SUCCESS;
+        if (ok) {
+            const float * values = static_cast<const float *>(p->data);
+            for (size_t i = 0; i < index_.size(); ++i) {
+                tokens[index_[i]].p = values[i];
+            }
+        }
+        if (buf != nullptr) {
+            safe_buffer_free(buf);
+        }
+        ggml_free(ctx);
+        logits_.clear();
+        index_.clear();
+        return ok;
+    }
+
+  private:
+    static constexpr size_t kBatch = 64;
+
+    static void compute(ggml_tensor * dst, int ith, int nth, void * userdata) {
+        const auto *       self = static_cast<const PendingConfidence *>(userdata);
+        float *            out  = static_cast<float *>(dst->data);
+        std::vector<float> scratch;
+        for (int64_t i = ith; i < dst->ne[0]; i += nth) {
+            out[i] = token_confidence(self->logits_.data() + i * self->n_classes_, self->n_classes_, scratch);
+        }
+    }
+
+    ggml_backend_t      backend_;
+    int                 n_classes_;
+    std::vector<float>  logits_;
+    std::vector<size_t> index_;
+};
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1231,8 +1296,8 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
 
     // Per-call scratch reused across every decode step.
     std::vector<float> scratch_x;
-    std::vector<float> scratch_probs;
     std::vector<float> logits;
+    PendingConfidence  confidence(pg.backend, n_token_cls);
 
     int last_token  = -1;  // sentinel: no previous token (start state)
     int step        = 0;
@@ -1312,15 +1377,16 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
         // ----- TDT emit + state advance -----
         const bool is_blank = (pred_token == blank_id);
         if (!is_blank) {
-            const int64_t tc0 = ggml_time_us();
-            const float   p   = token_confidence(token_logits, n_token_cls, scratch_probs);
-            t_conf_us += ggml_time_us() - tc0;
             TdtToken tok;
             tok.id              = pred_token;
-            tok.p               = p;
             tok.step_at_emit    = step;
             tok.duration_frames = duration;
             out_tokens.push_back(tok);
+            const int64_t tc0 = ggml_time_us();
+            if (!confidence.add(token_logits, out_tokens.size() - 1, out_tokens)) {
+                return TRANSCRIBE_ERR_BACKEND;
+            }
+            t_conf_us += ggml_time_us() - tc0;
 
             last_token = pred_token;
             std::swap(state, next_state);  // commit
@@ -1358,6 +1424,14 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
                 new_symbols = 0;
             }
         }
+    }
+
+    {
+        const int64_t tc0 = ggml_time_us();
+        if (!confidence.flush(out_tokens)) {
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+        t_conf_us += ggml_time_us() - tc0;
     }
 
     log_msg(TRANSCRIBE_LOG_LEVEL_DEBUG,
