@@ -11,6 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::sync::mpsc;
 use std::time::Duration;
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -26,6 +27,10 @@ const INPUT_RATE: u32 = 16_000;
 pub(super) enum Protocol {
     /// OpenAI's Realtime API in transcription mode.
     OpenAi,
+    /// GPT-Live sessions emit separate user and assistant transcripts.
+    GptLive,
+    /// OpenRouter relays ElevenLabs' native protocol.
+    Scribe,
     /// Mistral's realtime Voxtral endpoint.
     Mistral,
 }
@@ -33,6 +38,12 @@ pub(super) enum Protocol {
 impl Protocol {
     pub(super) fn of(provider: CloudProvider, model: &str) -> Option<Self> {
         match provider {
+            CloudProvider::OpenAi if model == "gpt-live-1" => Some(Self::GptLive),
+            CloudProvider::OpenRouter => match model {
+                "openai/gpt-live-1" => Some(Self::GptLive),
+                "elevenlabs/scribe-v3-live" | "elevenlabs/scribe-v2-realtime" => Some(Self::Scribe),
+                _ => None,
+            },
             CloudProvider::OpenAi
                 if ["gpt-live-transcribe", "gpt-realtime-whisper"]
                     .iter()
@@ -49,17 +60,23 @@ impl Protocol {
         }
     }
 
-    /// OpenAI only takes 24 kHz PCM; Mistral takes the recorder's 16 kHz.
     fn sample_rate(self) -> u32 {
         match self {
-            Self::OpenAi => 24_000,
-            Self::Mistral => INPUT_RATE,
+            Self::OpenAi | Self::GptLive => 24_000,
+            Self::Mistral | Self::Scribe => INPUT_RATE,
         }
     }
 
     fn url(self, base_url: &str, model: &str) -> Result<String> {
         let base = base_url.replacen("https://", "wss://", 1);
         let url = match self {
+            Self::GptLive if model == "gpt-live-1" => {
+                reqwest::Url::parse(&format!("{base}/live/sessions"))
+            }
+            Self::GptLive | Self::Scribe => reqwest::Url::parse_with_params(
+                "wss://openrouter.ai/api/alpha/realtime",
+                [("model", model)],
+            ),
             Self::OpenAi => reqwest::Url::parse_with_params(
                 &format!("{base}/realtime"),
                 [("intent", "transcription")],
@@ -76,6 +93,20 @@ impl Protocol {
     /// single-language field is only set when exactly one language is expected.
     fn setup(self, model: &str, languages: &[String], words: &[String]) -> Value {
         match self {
+            Self::GptLive => json!({
+                "type": "session.start",
+                "session": {
+                    "model": model.trim_start_matches("openai/"),
+                    "instructions": "Listen silently to the user's dictation. Do not speak or respond.",
+                    "audio": {
+                        "format": { "type": "audio/pcm", "rate": self.sample_rate() },
+                        "output": { "voice": "marin" },
+                    },
+                    "delegation": { "type": "client" },
+                    "store": false,
+                },
+            }),
+            Self::Scribe => Value::Null,
             Self::OpenAi => {
                 let mut transcription = json!({ "model": model });
                 if model.starts_with("gpt-live-transcribe") {
@@ -131,6 +162,11 @@ impl Protocol {
             .collect::<Vec<_>>();
         let audio = base64::engine::general_purpose::STANDARD.encode(bytes);
         match self {
+            Self::GptLive => json!({ "type": "session.input_audio.append", "audio": audio }),
+            Self::Scribe => json!({
+                "message_type": "input_audio_chunk",
+                "audio_base_64": audio, "sample_rate": INPUT_RATE, "commit": false,
+            }),
             Self::OpenAi => json!({ "type": "input_audio_buffer.append", "audio": audio }),
             Self::Mistral => json!({ "type": "input_audio.append", "audio": audio }),
         }
@@ -138,6 +174,11 @@ impl Protocol {
 
     fn end(self) -> Value {
         match self {
+            Self::GptLive => json!({ "type": "session.close" }),
+            Self::Scribe => json!({
+                "message_type": "input_audio_chunk",
+                "audio_base_64": "", "sample_rate": INPUT_RATE, "commit": true,
+            }),
             Self::OpenAi => json!({ "type": "input_audio_buffer.commit" }),
             Self::Mistral => json!({ "type": "input_audio.end" }),
         }
@@ -146,6 +187,25 @@ impl Protocol {
     /// The transcript once a server event carries the final one, `None` for
     /// any other event.
     fn read(self, event: &Value) -> Result<Option<String>> {
+        if self == Self::Scribe
+            && let Some(kind) = event["message_type"].as_str()
+        {
+            if kind == "committed_transcript" {
+                return Ok(Some(
+                    event["text"]
+                        .as_str()
+                        .context("missing transcript")?
+                        .trim()
+                        .to_owned(),
+                ));
+            }
+            if kind.ends_with("error") || event.get("error").is_some() {
+                bail!(
+                    "{kind}: {}",
+                    event["error"].as_str().unwrap_or("stream rejected")
+                );
+            }
+        }
         let text = match (self, event["type"].as_str().unwrap_or_default()) {
             (_, "error") | (Self::OpenAi, "conversation.item.input_audio_transcription.failed") => {
                 bail!(
@@ -188,19 +248,26 @@ impl LiveSession {
         let label = settings.cloud_provider.label();
         let settings = settings.clone();
         std::thread::spawn(move || {
-            let outcome = tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .context("could not start streaming")
-                .and_then(|runtime| {
-                    runtime.block_on(async {
-                        tokio::select! {
-                            outcome = stream(&settings, audio_rx) => outcome,
-                            _ = alive_rx.recv() => Err(anyhow!("cancelled")),
-                        }
-                    })
-                });
-            let _ = result_tx.send(outcome);
+                .context("could not start streaming");
+            let runtime = match runtime {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = result_tx.send(Err(error));
+                    return;
+                }
+            };
+            runtime.block_on(async {
+                let mut shutdown = JoinSet::new();
+                let outcome = tokio::select! {
+                    outcome = stream(&settings, audio_rx, &mut shutdown) => outcome,
+                    _ = alive_rx.recv() => return,
+                };
+                let _ = result_tx.send(outcome);
+                let _ = tokio::time::timeout(Duration::from_secs(5), shutdown.join_next()).await;
+            });
         });
         let tap: AudioTap = Box::new(move |samples| {
             let _ = audio_tx.try_send(samples.to_vec());
@@ -233,6 +300,7 @@ impl LiveSession {
 async fn stream(
     settings: &AppSettings,
     audio: async_channel::Receiver<Vec<f32>>,
+    shutdown: &mut JoinSet<()>,
 ) -> Result<String> {
     let Endpoint {
         label,
@@ -285,24 +353,53 @@ async fn stream(
     };
     let rejected = || format!("{label} stopped the stream");
 
-    // Settings sent before the server is ready may be ignored.
+    let setup = protocol.setup(&model, &language_hints(settings), &settings.custom_words);
+    if protocol == Protocol::GptLive {
+        send(setup.clone()).await?;
+    }
     loop {
         let Some(event) = event(incoming.next().await, label)? else {
             continue;
         };
         protocol.read(&event).with_context(rejected)?;
-        if event["type"] == "session.created" {
+        if match protocol {
+            Protocol::GptLive => event["type"] == "session.started",
+            Protocol::Scribe => event["message_type"] == "session_started",
+            _ => event["type"] == "session.created",
+        } {
             break;
         }
     }
-    send(protocol.setup(&model, &language_hints(settings), &settings.custom_words)).await?;
+    if matches!(protocol, Protocol::OpenAi | Protocol::Mistral) {
+        send(setup).await?;
+    }
 
     let mut resampler = Resampler::new(INPUT_RATE, protocol.sample_rate());
     let mut received = Vec::new();
     let mut converted = Vec::new();
     let mut input_open = true;
+    let mut transcript = String::new();
+    let mut pending_commits = 0usize;
+    let mut segment_samples = 0;
+    let mut close_at = None;
+    let mut live = LiveTranscript::default();
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(close_at.unwrap_or_else(tokio::time::Instant::now)), if close_at.is_some() => {
+                send(protocol.end()).await?;
+                if live.covers_end(received.len()) {
+                    // The final usage event can lag the transcript by a full round trip.
+                    shutdown.spawn(async move {
+                        while let Ok(message) = event(incoming.next().await, label) {
+                            if message.is_some_and(|event| event["type"] == "session.closed") {
+                                break;
+                            }
+                        }
+                    });
+                    return Ok(live.text.trim().to_owned());
+                }
+                close_at = None;
+            }
             samples = audio.recv(), if input_open => {
                 let finished = samples.is_err();
                 let samples = samples.unwrap_or_default();
@@ -315,21 +412,114 @@ async fn stream(
                     }
                     None => &samples[..],
                 };
-                if !chunk.is_empty() {
-                    send(protocol.append(chunk)).await?;
+                for part in chunk.chunks(protocol.sample_rate() as usize / 5) {
+                    let mut frame = protocol.append(part);
+                    if protocol == Protocol::Scribe {
+                        // Commit before Scribe auto-splits at ~36s. Count replies
+                        // so stopping with a commit in flight keeps the tail.
+                        segment_samples += part.len();
+                        if segment_samples >= 25 * INPUT_RATE as usize {
+                            frame["commit"] = json!(true);
+                            pending_commits += 1;
+                            segment_samples = 0;
+                        }
+                    }
+                    send(frame).await?;
                 }
                 if finished {
+                    if protocol == Protocol::GptLive {
+                        // GPT-Live has no commit event. Silence advances its
+                        // timeline so the last words can arrive before close.
+                        send(protocol.append(&vec![0.0; protocol.sample_rate() as usize])).await?;
+                        input_open = false;
+                        close_at = Some(tokio::time::Instant::now() + live.drain_time(received.len()));
+                        continue;
+                    }
+                    if protocol == Protocol::Scribe {
+                        if segment_samples == 0 {
+                            if pending_commits == 0 {
+                                return Ok(transcript);
+                            }
+                            input_open = false;
+                            continue;
+                        }
+                        pending_commits += 1;
+                    }
                     send(protocol.end()).await?;
                     input_open = false;
                 }
             }
             message = incoming.next() => {
-                if let Some(event) = event(message, label)?
-                    && let Some(text) = protocol.read(&event).with_context(rejected)?
-                {
-                    return Ok(text);
+                let Some(event) = event(message, label)? else { continue };
+                if let Some(text) = protocol.read(&event).with_context(rejected)? {
+                    if protocol != Protocol::Scribe {
+                        return Ok(text);
+                    }
+                    if !transcript.is_empty() && !text.is_empty() {
+                        transcript.push(' ');
+                    }
+                    transcript.push_str(&text);
+                    pending_commits = pending_commits.saturating_sub(1);
+                    if !input_open && pending_commits == 0 {
+                        return Ok(transcript);
+                    }
+                }
+                if protocol == Protocol::GptLive {
+                    live.observe(&event)?;
+                    if close_at.is_some() && event["type"] == "session.input_transcript.delta" && live.covers_end(received.len()) {
+                        close_at = Some(tokio::time::Instant::now() + live.drain_time(received.len()));
+                    }
+                    if event["type"] == "session.closed" {
+                        if input_open || close_at.is_some() || event["reason"] != "close_requested" {
+                            bail!("{label} ended the session: {}", event["reason"]);
+                        }
+                        anyhow::ensure!(!live.text.trim().is_empty(), "{label} returned no input transcript");
+                        return Ok(live.text.trim().to_owned());
+                    }
                 }
             }
+        }
+    }
+}
+
+#[derive(Default)]
+struct LiveTranscript {
+    text: String,
+    end_ms: u64,
+}
+
+impl LiveTranscript {
+    fn observe(&mut self, event: &Value) -> Result<()> {
+        if event["type"] == "session.input_transcript.delta" {
+            self.text.push_str(
+                event["delta"]
+                    .as_str()
+                    .context("missing input transcript delta")?,
+            );
+            self.end_ms = event["end_ms"].as_u64().unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    // Timestamps are approximate. Only take the fast path once the input
+    // transcript extends into the silence appended after the recording.
+    fn covers_end(&self, samples: usize) -> bool {
+        self.end_ms >= samples as u64 * 1000 / u64::from(INPUT_RATE) + 200
+            && !self.text.trim().is_empty()
+    }
+
+    fn drain_time(&self, samples: usize) -> Duration {
+        if !self.covers_end(samples) {
+            Duration::from_millis(1250)
+        } else if self
+            .text
+            .trim_end()
+            .ends_with(['.', '?', '!', '。', '？', '！'])
+        {
+            Duration::ZERO
+        } else {
+            // Punctuation can arrive separately from the last word.
+            Duration::from_millis(200)
         }
     }
 }
@@ -360,6 +550,69 @@ fn event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_uses_only_input_and_waits_for_the_tail() {
+        let protocol = Protocol::of(CloudProvider::OpenAi, "gpt-live-1").unwrap();
+        assert_eq!(
+            protocol
+                .url("https://api.openai.com/v1", "gpt-live-1")
+                .unwrap(),
+            "wss://api.openai.com/v1/live/sessions"
+        );
+        let mut live = LiveTranscript::default();
+        live.observe(&json!({"type":"session.input_transcript.delta","delta":"Go", "end_ms":900}))
+            .unwrap();
+        live.observe(
+            &json!({"type":"session.output_transcript.delta","delta":"Sure.", "end_ms":1600}),
+        )
+        .unwrap();
+        assert!(!live.covers_end(16000));
+        live.observe(
+            &json!({"type":"session.input_transcript.delta","delta":" go", "end_ms":1400}),
+        )
+        .unwrap();
+        assert!(live.covers_end(16000));
+        assert!(!live.drain_time(16000).is_zero());
+        live.observe(&json!({"type":"session.input_transcript.delta","delta":".", "end_ms":1600}))
+            .unwrap();
+        assert_eq!(live.text, "Go go.");
+        assert!(live.drain_time(16000).is_zero());
+    }
+
+    #[test]
+    fn openrouter_scribe_streams_pcm_and_reads_commits() {
+        let model = "elevenlabs/scribe-v3-live";
+        let protocol = Protocol::of(CloudProvider::OpenRouter, model).unwrap();
+        assert_eq!(
+            protocol.url("https://openrouter.ai/api/v1", model).unwrap(),
+            "wss://openrouter.ai/api/alpha/realtime?model=elevenlabs%2Fscribe-v3-live"
+        );
+        assert_eq!(protocol.append(&[0.0])["audio_base_64"], "AAA=");
+        assert_eq!(protocol.end()["commit"], true);
+        assert_eq!(
+            protocol
+                .read(&json!({"message_type":"partial_transcript","text":"Hi"}))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            protocol
+                .read(&json!({"message_type":"committed_transcript","text":"Hi!"}))
+                .unwrap()
+                .as_deref(),
+            Some("Hi!")
+        );
+        assert!(
+            protocol
+                .read(&json!({"message_type":"auth_error","error":"bad key"}))
+                .is_err()
+        );
+        assert_eq!(
+            Protocol::of(CloudProvider::OpenRouter, "elevenlabs/scribe-v2"),
+            None
+        );
+    }
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()

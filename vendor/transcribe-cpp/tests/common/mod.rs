@@ -111,6 +111,15 @@ pub fn smoke_itn_model() -> Option<PathBuf> {
     )
 }
 
+/// Cohere Transcribe 2 model whose generic transcript-style parameter
+/// selects the verbatim or clean prompt.
+pub fn smoke_style_model() -> Option<PathBuf> {
+    family_model(
+        "TRANSCRIBE_SMOKE_STYLE_MODEL",
+        "models/cohere-transcribe-2.0-nano/cohere-transcribe-2.0-nano-BF16.gguf",
+    )
+}
+
 /// Sortformer diarizer (DIARIZE role only) plus its two-speaker sample, or
 /// `None` (with a skip note) when either is absent.
 pub fn smoke_sortformer_fixtures(test: &str) -> Option<(PathBuf, Vec<f32>)> {
@@ -138,6 +147,20 @@ pub fn smoke_langid_model(test: &str) -> Option<PathBuf> {
         eprintln!("skip {test}: langid model absent (set TRANSCRIBE_SMOKE_LANGID_MODEL)");
     }
     model
+}
+
+/// A toy GGUF under tests/fixtures/, or `None` (with a skip note).
+pub fn toy_fixture(file: &str, test: &str) -> Option<PathBuf> {
+    ensure_backends();
+    let path = repo_root().join("tests/fixtures").join(file);
+    if !path.is_file() {
+        eprintln!(
+            "skip {test}: {} absent (build the C++ `fixtures` target)",
+            path.display()
+        );
+        return None;
+    }
+    Some(path)
 }
 
 /// The toy ecapa_tdnn GGUF the C++ build generates under tests/fixtures/
@@ -170,6 +193,35 @@ pub fn vad_toy_model(test: &str) -> Option<PathBuf> {
         return None;
     }
     Some(path)
+}
+
+/// A toy TURN GGUF the C++ build generates under tests/fixtures/
+/// (`arch_smart_turn.gguf`: clip model, 3200-sample window; `arch_sava.gguf`:
+/// streaming, 640-sample frames, speech track), or `None` (with a skip note)
+/// before the C++ test fixtures have been built.
+pub fn turn_toy_model(file: &str, test: &str) -> Option<PathBuf> {
+    ensure_backends();
+    let path = repo_root().join("tests/fixtures").join(file);
+    if !path.is_file() {
+        eprintln!(
+            "skip {test}: {} absent (build the C++ `fixtures` target)",
+            path.display()
+        );
+        return None;
+    }
+    Some(path)
+}
+
+/// Real TURN canaries (local-only): Smart Turn v3.2 and SAVA.
+pub fn smoke_smart_turn_model() -> Option<PathBuf> {
+    family_model(
+        "TRANSCRIBE_SMOKE_SMART_TURN_MODEL",
+        "models/smart-turn-v3.2/smart-turn-v3.2-Q8_0.gguf",
+    )
+}
+
+pub fn smoke_sava_model() -> Option<PathBuf> {
+    family_model("TRANSCRIBE_SMOKE_SAVA_MODEL", "models/sava/sava-Q8_0.gguf")
 }
 
 /// Both fixtures together; prints a skip note and returns `None` if either is

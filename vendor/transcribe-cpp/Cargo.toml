@@ -11,9 +11,9 @@
 
 [package]
 edition = "2021"
-rust-version = "1.74"
+rust-version = "1.82"
 name = "transcribe-cpp"
-version = "0.4.2"
+version = "0.6.0"
 build = "build.rs"
 links = "transcribe_cpp"
 autolib = false
@@ -48,7 +48,10 @@ dynamic-backends = [
 metal = ["transcribe-cpp-sys/metal"]
 openmp = ["transcribe-cpp-sys/openmp"]
 rocm = ["transcribe-cpp-sys/rocm"]
-serde = ["dep:serde"]
+serde = [
+    "dep:serde",
+    "transcribe-cpp-types/serde",
+]
 shared = ["transcribe-cpp-sys/shared"]
 vulkan = ["transcribe-cpp-sys/vulkan"]
 
@@ -63,6 +66,10 @@ path = "examples/backend-select.rs"
 [[example]]
 name = "batch"
 path = "examples/batch.rs"
+
+[[example]]
+name = "diarize-stream"
+path = "examples/diarize-stream.rs"
 
 [[example]]
 name = "error-handling"
@@ -109,12 +116,20 @@ name = "langid"
 path = "tests/langid.rs"
 
 [[test]]
+name = "metadata_only"
+path = "tests/metadata_only.rs"
+
+[[test]]
 name = "no_model"
 path = "tests/no_model.rs"
 
 [[test]]
 name = "prompting"
 path = "tests/prompting.rs"
+
+[[test]]
+name = "reexports"
+path = "tests/reexports.rs"
 
 [[test]]
 name = "serde"
@@ -127,6 +142,10 @@ path = "tests/streaming.rs"
 [[test]]
 name = "transcribe"
 path = "tests/transcribe.rs"
+
+[[test]]
+name = "turn"
+path = "tests/turn.rs"
 
 [[test]]
 name = "vad"
@@ -144,9 +163,13 @@ optional = true
 version = "2"
 
 [dependencies.transcribe-cpp-sys]
-version = "0.4.2"
+version = "0.6.0"
 path = "../transcribe-cpp-sys"
 default-features = false
+
+[dependencies.transcribe-cpp-types]
+version = "=0.6.0"
+path = "../transcribe-cpp-types"
 
 [dev-dependencies.hound]
 version = "3"

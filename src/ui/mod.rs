@@ -11,10 +11,11 @@ use crate::permissions::{self, PermissionStatus, PermissionStatuses};
 use crate::settings::{AppSettings, CloudProvider, PasteMethod, RouteSetting, TranscriptionMode};
 use crate::theme;
 use gpui::{
-    AnimationExt, AnyElement, App, Bounds, Context, CursorStyle, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, Path, Pixels, Render, SharedString, Size, SpringAnimation,
-    SpringConfig, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, canvas, deferred, div, point, prelude::*, px, relative, size, svg,
+    Anchor, AnchoredPositionMode, AnimationExt, AnyElement, App, Bounds, Context, CursorStyle,
+    FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, Path, PathBuilder, Pixels, Render,
+    SharedString, Size, SpringAnimation, SpringConfig, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, anchored, canvas, deferred, div, point,
+    prelude::*, px, relative, size, svg,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -606,6 +607,7 @@ impl RootView {
     ) -> AnyElement {
         let is_open = self.open_dropdown.as_ref() == Some(&id);
         let toggle_id = id.clone();
+        let trigger_size = size(px(width), px(30.0));
         div()
             .relative()
             .w(px(width))
@@ -613,7 +615,7 @@ impl RootView {
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-trigger")))
-                    .h(px(30.0))
+                    .h(trigger_size.height)
                     .w_full()
                     .px_2p5()
                     .rounded_md()
@@ -669,45 +671,51 @@ impl RootView {
                     })),
             )
             .when(is_open, |container| {
+                let panel = div()
+                    .id(SharedString::from(format!("{id}-panel")))
+                    .w(trigger_size.width)
+                    .flex()
+                    .flex_col()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::raised())
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_dropdown(cx)))
+                    .when(searchable, |panel| {
+                        panel.child(div().p_1().child(self.search_field(
+                            SharedString::from(format!("{id}-search")),
+                            "Search or type a model id",
+                            &self.dropdown_search,
+                            &self.dropdown_search_focus,
+                            |this| &mut this.dropdown_search,
+                            cx,
+                        )))
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id}-options")))
+                            .max_h(px(250.0))
+                            .overflow_y_scroll()
+                            .py_1()
+                            .children(options()),
+                    );
                 container.child(
                     deferred(
-                        div()
-                            .id(SharedString::from(format!("{id}-panel")))
-                            .absolute()
-                            .top(px(34.0))
-                            .left_0()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme::border())
-                            .bg(theme::raised())
-                            .shadow_lg()
-                            .occlude()
-                            .on_mouse_move(|_, _, cx| cx.stop_propagation())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_down_out(
-                                cx.listener(|this, _, _, cx| this.close_dropdown(cx)),
-                            )
-                            .when(searchable, |panel| {
-                                panel.child(div().p_1().child(self.search_field(
-                                    SharedString::from(format!("{id}-search")),
-                                    "Search or type a model id",
-                                    &self.dropdown_search,
-                                    &self.dropdown_search_focus,
-                                    |this| &mut this.dropdown_search,
-                                    cx,
-                                )))
-                            })
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id}-options")))
-                                    .max_h(px(250.0))
-                                    .overflow_y_scroll()
-                                    .py_1()
-                                    .children(options()),
-                            ),
+                        div().absolute().top_0().left_0().child(
+                            anchored()
+                                .position_mode(AnchoredPositionMode::Local)
+                                .attach(
+                                    Bounds::new(point(px(0.), px(0.)), trigger_size),
+                                    Anchor::BottomLeft,
+                                )
+                                .offset(point(px(0.), px(4.)))
+                                .snap_to_window_with_margin(px(8.))
+                                .child(panel),
+                        ),
                     )
                     .with_priority(20),
                 )
@@ -2747,6 +2755,39 @@ impl RootView {
             |settings, value| settings.post_process_enabled = value,
         )];
         if self.settings.post_process_enabled {
+            cleanup_rows.push(self.toggle_row(
+                "post-process-local",
+                "Use local model",
+                self.settings.post_process_local,
+                cx,
+                |settings, value| settings.post_process_local = value,
+            ));
+        }
+        if self.settings.post_process_enabled && self.settings.post_process_local {
+            cleanup_rows.push(self.action_row(
+                "post-process-local-url",
+                "Local server",
+                self.settings.post_process_local_url.clone(),
+                cx,
+                |this, cx| {
+                    let current = this.settings.post_process_local_url.clone();
+                    Self::after_modal(
+                        cx,
+                        move || {
+                            dialogs::prompt(
+                                "Local server",
+                                "Base URL of the llama-server running the cleanup model",
+                                &current,
+                                false,
+                            )
+                        },
+                        |this, value, cx| {
+                            this.save(|settings| settings.post_process_local_url = value, cx);
+                        },
+                    );
+                },
+            ));
+        } else if self.settings.post_process_enabled {
             cleanup_rows.extend([
                 self.action_row(
                     "post-process-url",
@@ -3548,8 +3589,11 @@ impl Render for RecordingOverlay {
                                     accent,
                                     (0.1 + 0.32 * peak) * (1.0 - settled),
                                 );
-                                window.paint_path(squircle(bounds, 1.0), border);
-                                window.paint_path(squircle(bounds, 2.0), theme::raised());
+                                for (inset, color) in [(1.0, border), (2.0, theme::raised())] {
+                                    if let Ok(path) = squircle(bounds, inset) {
+                                        window.paint_path(path, color);
+                                    }
+                                }
                             },
                         )
                         .absolute()
@@ -3574,7 +3618,7 @@ impl Render for RecordingOverlay {
 /// takes the curvature from zero up to the arc's instead of switching to it
 /// abruptly. The caps are quadratic curves, which GPUI anti-aliases; the long
 /// edges are straight lines.
-fn squircle(bounds: Bounds<Pixels>, inset: f32) -> Path<Pixels> {
+fn squircle(bounds: Bounds<Pixels>, inset: f32) -> anyhow::Result<Path> {
     /// Where the easing hands over to the circular arc, measured from the
     /// top of the cap. Larger means a longer, more visible blend.
     const BLEND: f32 = 40.0_f32.to_radians();
@@ -3621,7 +3665,7 @@ fn squircle(bounds: Bounds<Pixels>, inset: f32) -> Path<Pixels> {
         point(px(cx + side * x), px(middle + half * (y - r)))
     };
     // Sweeps a cap half as quadratics, each fitted through its midpoint.
-    let sweep = |path: &mut Path<Pixels>, side: f32, half: f32, from: f32, to: f32| {
+    let sweep = |path: &mut PathBuilder, side: f32, half: f32, from: f32, to: f32| {
         let step = (to - from) / SEGMENTS as f32;
         for segment in 0..SEGMENTS {
             let t0 = from + step * segment as f32;
@@ -3634,9 +3678,8 @@ fn squircle(bounds: Bounds<Pixels>, inset: f32) -> Path<Pixels> {
         }
     };
 
-    // The outline must stay convex: any triangle that overlaps another shows
-    // as a darker patch as soon as the pill is translucent.
-    let mut path = Path::new(cap(-1.0, -1.0, 0.0));
+    let mut path = PathBuilder::fill();
+    path.move_to(cap(-1.0, -1.0, 0.0));
     path.line_to(cap(1.0, -1.0, 0.0));
     sweep(&mut path, 1.0, -1.0, 0.0, 0.5);
     sweep(&mut path, 1.0, -1.0, 0.5, 1.0);
@@ -3647,7 +3690,8 @@ fn squircle(bounds: Bounds<Pixels>, inset: f32) -> Path<Pixels> {
     sweep(&mut path, -1.0, 1.0, 0.5, 1.0);
     sweep(&mut path, -1.0, -1.0, 1.0, 0.5);
     sweep(&mut path, -1.0, -1.0, 0.5, 0.0);
-    path
+    path.close();
+    path.build()
 }
 
 fn elapsed_fraction(since: Instant, seconds: f32) -> f32 {

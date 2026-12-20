@@ -198,74 +198,7 @@ transcribe_status read_whisper_hparams(const gguf_context * gguf, WhisperHParams
         return st;
     }
 
-    // Frontend.
-    if (auto st = read_required_string_kv(gguf, "stt.frontend.type", kFamilyTag, hp.fe_type); st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_u32_kv(gguf, "stt.frontend.num_mels", kFamilyTag, hp.fe_num_mels);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_u32_kv(gguf, "stt.frontend.sample_rate", kFamilyTag, hp.fe_sample_rate);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_u32_kv(gguf, "stt.frontend.n_fft", kFamilyTag, hp.fe_n_fft); st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_u32_kv(gguf, "stt.frontend.win_length", kFamilyTag, hp.fe_win_length);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_u32_kv(gguf, "stt.frontend.hop_length", kFamilyTag, hp.fe_hop_length);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_string_kv(gguf, "stt.frontend.window", kFamilyTag, hp.fe_window); st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_required_string_kv(gguf, "stt.frontend.normalize", kFamilyTag, hp.fe_normalize);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.dither", kFamilyTag, 0.0f, hp.fe_dither);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.pre_emphasis", kFamilyTag, 0.0f, hp.fe_pre_emphasis);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.f_min", kFamilyTag, 0.0f, hp.fe_f_min);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.f_max", kFamilyTag, 8000.0f, hp.fe_f_max);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_string_kv(gguf, "stt.frontend.pad_mode", kFamilyTag, "reflect", hp.fe_pad_mode);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_bool_kv(gguf, "stt.frontend.center", kFamilyTag, true, hp.fe_center);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_string_kv(gguf, "stt.frontend.mel_norm", kFamilyTag, "slaney", hp.fe_mel_norm);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.chunk_length", kFamilyTag, hp.fe_chunk_length);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.n_samples", kFamilyTag, hp.fe_n_samples);
-        st != TRANSCRIBE_OK) {
-        return st;
-    }
-    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.nb_max_frames", kFamilyTag, hp.fe_nb_max_frames);
-        st != TRANSCRIBE_OK) {
+    if (auto st = read_whisper_frontend_hparams(gguf, hp); st != TRANSCRIBE_OK) {
         return st;
     }
 
@@ -348,6 +281,89 @@ transcribe_status read_whisper_hparams(const gguf_context * gguf, WhisperHParams
                                             "must be set");
         return TRANSCRIBE_ERR_GGUF;
     }
+    if (hp.fe_num_mels != hp.enc_num_mel_bins) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper: frontend num_mels (%d) != encoder num_mel_bins (%d)",
+                hp.fe_num_mels, hp.enc_num_mel_bins);
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status read_whisper_frontend_hparams(const gguf_context * gguf, WhisperHParams & hp) {
+    if (gguf == nullptr) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+
+    if (auto st = read_required_string_kv(gguf, "stt.frontend.type", kFamilyTag, hp.fe_type); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_u32_kv(gguf, "stt.frontend.num_mels", kFamilyTag, hp.fe_num_mels);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_u32_kv(gguf, "stt.frontend.sample_rate", kFamilyTag, hp.fe_sample_rate);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_u32_kv(gguf, "stt.frontend.n_fft", kFamilyTag, hp.fe_n_fft); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_u32_kv(gguf, "stt.frontend.win_length", kFamilyTag, hp.fe_win_length);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_u32_kv(gguf, "stt.frontend.hop_length", kFamilyTag, hp.fe_hop_length);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_string_kv(gguf, "stt.frontend.window", kFamilyTag, hp.fe_window); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_required_string_kv(gguf, "stt.frontend.normalize", kFamilyTag, hp.fe_normalize);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.dither", kFamilyTag, 0.0f, hp.fe_dither);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.pre_emphasis", kFamilyTag, 0.0f, hp.fe_pre_emphasis);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.f_min", kFamilyTag, 0.0f, hp.fe_f_min);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_f32_kv(gguf, "stt.frontend.f_max", kFamilyTag, 8000.0f, hp.fe_f_max);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_string_kv(gguf, "stt.frontend.pad_mode", kFamilyTag, "reflect", hp.fe_pad_mode);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_bool_kv(gguf, "stt.frontend.center", kFamilyTag, true, hp.fe_center);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_string_kv(gguf, "stt.frontend.mel_norm", kFamilyTag, "slaney", hp.fe_mel_norm);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.chunk_length", kFamilyTag, hp.fe_chunk_length);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.n_samples", kFamilyTag, hp.fe_n_samples);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = read_optional_u32_kv(gguf, "stt.frontend.nb_max_frames", kFamilyTag, hp.fe_nb_max_frames);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+
     if (hp.fe_num_mels <= 0 || hp.fe_sample_rate <= 0 || hp.fe_n_fft <= 0 || hp.fe_win_length <= 0 ||
         hp.fe_hop_length <= 0) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper: frontend dimensions must be positive");
@@ -361,11 +377,6 @@ transcribe_status read_whisper_hparams(const gguf_context * gguf, WhisperHParams
                 "whisper: frontend win_length (%d) != n_fft (%d); "
                 "only full-length window is supported",
                 hp.fe_win_length, hp.fe_n_fft);
-        return TRANSCRIBE_ERR_GGUF;
-    }
-    if (hp.fe_num_mels != hp.enc_num_mel_bins) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "whisper: frontend num_mels (%d) != encoder num_mel_bins (%d)",
-                hp.fe_num_mels, hp.enc_num_mel_bins);
         return TRANSCRIBE_ERR_GGUF;
     }
     if (hp.fe_type != "mel") {

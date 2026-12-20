@@ -8,24 +8,29 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Static hosts tried in order; a file lives at `{mirror}/{repo}/{revision}/{filename}`.
-/// The catalog package no longer lists them, so they are pinned here as in Handy.
-const MIRRORS: &[&str] = &["https://blob.handy.computer"];
+/// URL templates tried in order. The catalog package no longer lists mirrors,
+/// so Handy's is pinned here, with Hugging Face behind it for files the mirror
+/// has not synced yet.
+const MIRRORS: &[&str] = &[
+    "https://blob.handy.computer/{repo}/{revision}/{filename}",
+    "https://huggingface.co/{repo}/resolve/{revision}/{filename}",
+];
 
 /// List order and the "Recommended" badge, keyed by catalog id. The package
 /// carries no ranking, so this is Handy's editorial order, kept from the
-/// previous catalog format.
+/// previous catalog format, plus Cohere Transcribe 2 Nano.
 const RANKING: &[(&str, u32, bool)] = &[
     ("parakeet-unified-en-0.6b", 1, true),
     ("nemotron-3.5-asr-streaming-0.6b", 2, true),
     ("canary-180m-flash", 3, true),
-    ("cohere-transcribe-03-2026", 4, true),
-    ("whisper-medium", 5, true),
-    ("Voxtral-Mini-4B-Realtime-2602", 6, false),
-    ("parakeet-tdt-0.6b-v3", 7, false),
-    ("parakeet-tdt-0.6b-v2", 8, false),
-    ("Qwen3-ASR-0.6B", 9, false),
-    ("Fun-ASR-MLT-Nano-2512", 10, false),
+    ("cohere-transcribe-2.0-nano", 4, true),
+    ("cohere-transcribe-03-2026", 5, true),
+    ("whisper-medium", 6, true),
+    ("Voxtral-Mini-4B-Realtime-2602", 7, false),
+    ("parakeet-tdt-0.6b-v3", 8, false),
+    ("parakeet-tdt-0.6b-v2", 9, false),
+    ("Qwen3-ASR-0.6B", 10, false),
+    ("Fun-ASR-MLT-Nano-2512", 11, false),
 ];
 
 /// `resources/model-catalog.json` is a verbatim copy of the `catalog.json` in
@@ -415,13 +420,10 @@ impl ModelRegistry {
 
         let mut last_error = anyhow!("no download mirrors are configured");
         for mirror in MIRRORS {
-            let url = format!(
-                "{}/{}/{}/{}",
-                mirror.trim_end_matches('/'),
-                model.id,
-                model.revision,
-                file.filename
-            );
+            let url = mirror
+                .replace("{repo}", &model.id)
+                .replace("{revision}", &model.revision)
+                .replace("{filename}", &file.filename);
             match fetch_resumable(
                 &client,
                 &url,

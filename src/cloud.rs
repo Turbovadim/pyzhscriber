@@ -55,7 +55,7 @@ impl CloudProvider {
     /// fetched by `openrouter_models`.
     pub fn models(self) -> &'static [&'static str] {
         match self {
-            Self::OpenAi => &["gpt-transcribe", "gpt-live-transcribe"],
+            Self::OpenAi => &["gpt-transcribe", "gpt-live-transcribe", "gpt-live-1"],
             Self::Groq => &["whisper-large-v3-turbo", "whisper-large-v3"],
             Self::Mistral => &[
                 "voxtral-mini-transcribe-3",
@@ -67,7 +67,13 @@ impl CloudProvider {
                 "gemini-3.5-flash-lite",
                 "gemini-3.8-flash",
             ],
-            Self::OpenRouter => &["openai/whisper-large-v3", "microsoft/mai-transcribe-2"],
+            Self::OpenRouter => &[
+                "openai/whisper-large-v3",
+                "microsoft/mai-transcribe-2",
+                "elevenlabs/scribe-v3-live",
+                "elevenlabs/scribe-v2-realtime",
+                "openai/gpt-live-1",
+            ],
             Self::Custom => &[],
         }
     }
@@ -159,8 +165,7 @@ pub struct CloudModel {
     pub name: String,
 }
 
-/// Every model OpenRouter serves on `/audio/transcriptions`. The listing is
-/// public, so no API key is needed.
+/// The public transcription listing omits models served over WebSockets.
 pub fn openrouter_models() -> Result<Vec<CloudModel>> {
     #[derive(serde::Deserialize)]
     struct Listing {
@@ -170,7 +175,19 @@ pub fn openrouter_models() -> Result<Vec<CloudModel>> {
         .timeout(Duration::from_secs(15))
         .build()?
         .get("https://openrouter.ai/api/v1/models?output_modalities=transcription");
-    let listing: Listing = serde_json::from_value(send(request, "OpenRouter")?)?;
+    let mut listing: Listing = serde_json::from_value(send(request, "OpenRouter")?)?;
+    for &id in CloudProvider::OpenRouter.models().iter().rev() {
+        if is_streaming(CloudProvider::OpenRouter, id) {
+            listing.data.retain(|model| model.id != id);
+            listing.data.insert(
+                0,
+                CloudModel {
+                    id: id.into(),
+                    name: format!("{id} · streaming"),
+                },
+            );
+        }
+    }
     Ok(listing.data)
 }
 

@@ -11,9 +11,9 @@
 
 [package]
 edition = "2021"
-rust-version = "1.74"
+rust-version = "1.82"
 name = "transcribe-cpp-sys"
-version = "0.4.2"
+version = "0.6.0"
 build = "bindings/rust/sys/build.rs"
 links = "transcribe"
 include = [

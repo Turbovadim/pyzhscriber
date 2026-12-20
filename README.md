@@ -13,12 +13,13 @@ This is a developer preview for macOS with Apple Silicon. Download the DMG from 
 - Menu bar controls with optional Dock hiding, and a pill voice sensitivity slider from 0.25× to 6×.
 - Direct typing, clipboard paste, or clipboard-only output.
 - Local transcript history and recording playback.
-- Optional transcript cleanup through an OpenAI-compatible API.
-- Optional cloud dictation through OpenAI, Groq, Mistral, Google Gemini, OpenRouter or any OpenAI-compatible server, with your own API key. Streaming models (OpenAI `gpt-live-transcribe`, Mistral `voxtral-mini-transcribe-realtime-3`) receive audio while you speak, so the text is ready almost as soon as you stop. Local models take over when a cloud request fails.
+- Optional transcript cleanup through an OpenAI-compatible API, or a local fine-tuned model served by llama-server (see [training/cleanup](training/cleanup/README.md)).
+- Optional cloud dictation through OpenAI, Groq, Mistral, Google Gemini, OpenRouter or any OpenAI-compatible server, with your own API key. Models marked **streaming** receive audio while you speak. Local models take over when a cloud request fails.
+- In **General → Cloud**, choose OpenAI for `gpt-live-transcribe` or experimental `gpt-live-1`, Mistral for realtime Voxtral, or OpenRouter for Scribe v3 Live, Scribe v2 Realtime and GPT-Live 1. OpenRouter requires realtime alpha access. GPT-Live 1 uses only the input transcript and estimates when the last words have arrived, so check the end of your dictation.
 
 ## Build and run
 
-Install Rust through rustup, Xcode with its command-line tools, and CMake. The repository pins Rust 1.98.1 in `rust-toolchain.toml`; rustup installs it when you run Cargo. Native dependencies compile C/C++ and Metal code, so the first build can take a while.
+Install Rust through rustup, Xcode with its command-line tools, and CMake. The repository pins Rust 1.100.0 in `rust-toolchain.toml`; rustup installs it when you run Cargo. Native dependencies compile C/C++ and Metal code, so the first build can take a while.
 
 With Homebrew installed, CMake can be installed with:
 
@@ -138,7 +139,7 @@ Settings, downloaded models, transcript history, and recordings live under:
 
 The directory contains `settings.json`, `models/`, `history.db`, and `recordings/`. Logs are written to `~/Library/Logs/Pyzhscriber.log`.
 
-AI cleanup is disabled by default. Enabling it sends transcript text to the configured API endpoint. Its API key is stored in plain text in `settings.json`. Keep settings, history, recordings, and logs out of commits and issue attachments.
+AI cleanup is disabled by default. Enabling it sends transcript text to the configured API endpoint, or with **Use local model** to the llama-server on this machine. Its API key is stored in plain text in `settings.json`. Keep settings, history, recordings, and logs out of commits and issue attachments.
 
 ## Development checks
 

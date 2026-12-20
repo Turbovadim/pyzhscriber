@@ -14,6 +14,7 @@ use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuntimeStatus {
@@ -276,6 +277,7 @@ impl AppController {
             log::info!("stop requested while no recording was active");
             return;
         }
+        let stopped = Instant::now();
         let session = self.live_session.lock().take();
         let audio = match self.recorder.stop() {
             Ok(audio) => audio,
@@ -289,7 +291,7 @@ impl AppController {
         }
         self.set_status(RuntimeStatus::Transcribing);
         let controller = self.clone();
-        std::thread::spawn(move || controller.finish_transcription(audio, session));
+        std::thread::spawn(move || controller.finish_transcription(audio, session, stopped));
     }
 
     pub fn cancel(&self) {
@@ -397,7 +399,12 @@ impl AppController {
     }
 
     /// `session` has already received this audio while it was recorded.
-    fn finish_transcription(&self, audio: Vec<f32>, session: Option<LiveSession>) {
+    fn finish_transcription(
+        &self,
+        audio: Vec<f32>,
+        session: Option<LiveSession>,
+        stopped: Instant,
+    ) {
         let settings = self.settings();
         let captured = audio.len();
         let mut audio = if settings.vad_enabled {
@@ -422,6 +429,7 @@ impl AppController {
         let result = self
             .transcribe_audio(&audio, &settings, session)
             .and_then(|done| {
+                let ready_ms = stopped.elapsed().as_millis();
                 let mut text = post_process::clean(&done.text, &settings)?;
                 if self.shutting_down.load(Ordering::SeqCst) || text.trim().is_empty() {
                     return Ok((None, done));
@@ -431,6 +439,11 @@ impl AppController {
                     text.push(' ');
                 }
                 output::deliver(&text, &settings)?;
+                log::info!(
+                    "{} after stop: transcript {ready_ms} ms, delivery {} ms",
+                    done.source,
+                    stopped.elapsed().as_millis()
+                );
                 Ok((Some(text), done))
             });
 

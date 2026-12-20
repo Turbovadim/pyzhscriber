@@ -115,6 +115,10 @@ pub struct AppSettings {
     pub post_process_model: String,
     pub post_process_api_key: String,
     pub post_process_prompt: String,
+    /// Clean with the fine-tuned model on a local llama-server instead of
+    /// the API above.
+    pub post_process_local: bool,
+    pub post_process_local_url: String,
     /// Transcribe through `cloud_provider` instead of local models, which
     /// still run when the cloud request fails.
     pub cloud_enabled: bool,
@@ -157,6 +161,8 @@ impl Default for AppSettings {
             post_process_model: String::new(),
             post_process_api_key: String::new(),
             post_process_prompt: "Clean the transcript without changing its meaning. Return only the cleaned text.\n\n${output}".into(),
+            post_process_local: false,
+            post_process_local_url: "http://127.0.0.1:8791/v1".into(),
             cloud_enabled: false,
             cloud_provider: CloudProvider::default(),
             cloud_accounts: Default::default(),

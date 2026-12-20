@@ -44,10 +44,12 @@ cp "$TARGET_DIR/release/pyzhscriber" "$MACOS_DIR/Pyzhscriber"
 cp -R "$PROJECT_DIR/resources/." "$RESOURCES_DIR/"
 
 # Shipping compiled ggml kernels avoids compiling ~35 Metal sources at launch,
-# which takes seconds and keeps the per-kernel libraries resident. This mirrors
-# ggml's non-embedded CMake build: default.metallib holds every kernel, and
-# ggml-tensor.metallib the Metal 4 tensor API variants that M5 GPUs use. The
-# vendored loader falls back to the embedded sources if either fails to load.
+# which takes seconds and keeps the per-kernel libraries resident. As in ggml's
+# non-embedded CMake build, default.metallib holds every kernel and
+# ggml-tensor.metallib the Metal 4 tensor API variants that M5 GPUs use. That
+# build leaves out conv.metal's tensor conv_2d, which ggml selects on M5, so it
+# is added here. The vendored loader falls back to the embedded sources if
+# either library fails to load.
 GGML_SRC="$PROJECT_DIR/vendor/transcribe-cpp-sys/ggml/src"
 METAL_KERNELS="$GGML_SRC/ggml-metal/kernels"
 METAL_AIR_DIR="$DIST_DIR/metal-air"
@@ -67,7 +69,7 @@ for source in "${METAL_SOURCES[@]}"; do
   xcrun -sdk macosx metal "${METAL_FLAGS[@]}" \
     -c "$METAL_KERNELS/$source.metal" -o "$METAL_AIR_DIR/$source.air" &
 done
-for source in mul_mm fa_f16; do
+for source in mul_mm_tensor fa_tensor conv; do
   xcrun -sdk macosx metal "${METAL_FLAGS[@]}" -mtargetos=macos26.0 -DGGML_METAL_HAS_TENSOR \
     -c "$METAL_KERNELS/$source.metal" -o "$METAL_AIR_DIR/${source}_tensor.air" &
 done
@@ -79,7 +81,8 @@ for source in "${METAL_SOURCES[@]}"; do
   air_files+=("$METAL_AIR_DIR/$source.air")
 done
 xcrun -sdk macosx metallib "${air_files[@]}" -o "$RESOURCES_DIR/default.metallib"
-xcrun -sdk macosx metallib "$METAL_AIR_DIR/mul_mm_tensor.air" "$METAL_AIR_DIR/fa_f16_tensor.air" \
+xcrun -sdk macosx metallib "$METAL_AIR_DIR/mul_mm_tensor_tensor.air" "$METAL_AIR_DIR/fa_tensor_tensor.air" \
+  "$METAL_AIR_DIR/conv_tensor.air" \
   -o "$RESOURCES_DIR/ggml-tensor.metallib"
 rm -rf "$METAL_AIR_DIR"
 

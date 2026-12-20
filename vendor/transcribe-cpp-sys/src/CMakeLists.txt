@@ -16,6 +16,7 @@ add_library(transcribe
     transcribe-diarize.cpp
     transcribe-langid.cpp
     transcribe-vad.cpp
+    transcribe-turn.cpp
     transcribe-loader.cpp
     transcribe-arch.cpp
     transcribe-meta.cpp
@@ -24,6 +25,7 @@ add_library(transcribe
     transcribe-model.cpp
     transcribe-tokenizer.cpp
     transcribe-prompting.cpp
+    transcribe-phrase-boost.cpp
     transcribe-unicode.cpp
     transcribe-unicode-data.cpp
     transcribe-debug.cpp
@@ -51,6 +53,14 @@ add_library(transcribe
     arch/cohere/weights.cpp
     arch/cohere/encoder.cpp
     arch/cohere/decoder.cpp
+    arch/cohere_v2/model.cpp
+    arch/cohere_v2/capabilities.cpp
+    arch/cohere_v2/weights.cpp
+    arch/cohere_v2/encoder.cpp
+    arch/cohere_v2/decoder.cpp
+    arch/cohere_v2/longform.cpp
+    arch/cohere_v2/text.cpp
+    arch/cohere_v2/align.cpp
     arch/canary/model.cpp
     arch/canary/capabilities.cpp
     arch/canary/weights.cpp
@@ -70,6 +80,9 @@ add_library(transcribe
     arch/sortformer/model.cpp
     arch/sortformer/stream.cpp
     arch/sortformer/weights.cpp
+    arch/nemotron3_diar/model.cpp
+    arch/nemotron3_diar/stream.cpp
+    arch/nemotron3_diar/weights.cpp
     arch/ecapa_tdnn/graph.cpp
     arch/ecapa_tdnn/model.cpp
     arch/ecapa_tdnn/weights.cpp
@@ -77,6 +90,10 @@ add_library(transcribe
     arch/silero_vad/encoder.cpp
     arch/silero_vad/model.cpp
     arch/silero_vad/weights.cpp
+    arch/smart_turn/model.cpp
+    arch/sava/graph.cpp
+    arch/sava/model.cpp
+    arch/sava/weights.cpp
     arch/voxtral/model.cpp
     arch/voxtral/capabilities.cpp
     arch/voxtral/weights.cpp
@@ -216,14 +233,9 @@ target_link_libraries(transcribe
 )
 
 # BLAS for the host decoder (cblas_sgemv in decoder.cpp). On Apple we
-# link Accelerate directly; elsewhere we probe for OpenBLAS / MKL /
-# BLIS via find_package(BLAS). When no BLAS is found the decoder falls
-# back to a scalar loop (~14x slower but functionally correct).
-# Apple Accelerate is a system framework (always present, nothing to vendor),
-# so it stays on unconditionally even for wheels. The non-Apple system-BLAS
-# probe is gated on TRANSCRIBE_USE_SYSTEM_BLAS: official provider wheels pass it
-# OFF so wheel-repair tools never vendor OpenBLAS/MKL/BLIS where it would fight
-# another BLAS/OpenMP runtime in the host process.
+# link Accelerate directly; elsewhere system BLAS is opt-in via
+# TRANSCRIBE_USE_SYSTEM_BLAS (default OFF; the fallback is within ~3%,
+# gigaam excepted, measured 2026-11-25).
 if(APPLE)
     target_link_libraries(transcribe PRIVATE "-framework Accelerate")
     target_compile_definitions(transcribe PRIVATE TRANSCRIBE_HAS_BLAS=1)
@@ -288,7 +300,7 @@ elseif(TRANSCRIBE_USE_SYSTEM_BLAS)
         message(STATUS "transcribe: no BLAS found — decoder uses scalar fallback")
     endif()
 else()
-    message(STATUS "transcribe: TRANSCRIBE_USE_SYSTEM_BLAS=OFF — decoder uses scalar fallback (official-wheel posture; no system BLAS vendored)")
+    message(STATUS "transcribe: TRANSCRIBE_USE_SYSTEM_BLAS=OFF — decoder uses scalar fallback (default)")
 endif()
 
 if(PROJECT_VERSION_MAJOR EQUAL 0)
@@ -351,3 +363,11 @@ if(WIN32)
 endif()
 
 transcribe_apply_warnings(transcribe)
+
+# nemotron3_diar/stream.cpp reproduces torch's CPU float arithmetic bit-for-bit
+# (Sleef logf, ATen sum order) for the speaker-cache top-k; the compiler must not
+# fuse its separate multiplies/adds into FMAs. Clang also honors the in-source
+# `#pragma clang fp contract(off)`; GCC needs the flag.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(arch/nemotron3_diar/stream.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()

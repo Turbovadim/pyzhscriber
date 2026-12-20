@@ -88,6 +88,10 @@ struct WhisperHParams {
 
 transcribe_status read_whisper_hparams(const gguf_context * gguf, WhisperHParams & hp);
 
+// The stt.frontend.* half of read_whisper_hparams, with its validation.
+// Shared with families that reuse Whisper's front end (smart_turn).
+transcribe_status read_whisper_frontend_hparams(const gguf_context * gguf, WhisperHParams & hp);
+
 // Shared mel frontend buffers. preprocessor_config.json ships the
 // exact slaney filterbank and Hann window the model was trained with;
 // the converter stores them verbatim so C++ does not need to
@@ -184,7 +188,9 @@ transcribe_status build_whisper_weights(ggml_context * ctx_meta, const WhisperHP
 // Resolve only one side of Whisper's encoder-decoder model. The Core ML path
 // uses these to keep decoder GGUF weights resident while leaving the duplicate
 // GGUF encoder unloaded. A failed Core ML prediction can load the encoder
-// subset later without replacing the decoder tensors.
+// subset later without replacing the decoder tensors. The encoder half is
+// also shared with families that reuse Whisper's encoder (smart_turn), which
+// read the frontend tensors themselves.
 transcribe_status build_whisper_encoder_weights(ggml_context * ctx_meta, const WhisperHParams & hp,
                                                 WhisperWeights & weights);
 transcribe_status build_whisper_decoder_weights(ggml_context * ctx_meta, const WhisperHParams & hp,

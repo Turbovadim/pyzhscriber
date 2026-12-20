@@ -35,7 +35,7 @@ The original constraints remain: retain the model and decoding behavior, preserv
 
 ## What is installed and what that means for memory
 
-The installed model is `canary-1b-v2-Q5_K_M.gguf`, the default quantization for Canary 1B v2 in the [catalog](../resources/model-catalog.json#L372). Its GGUF header and tensor directory were read without loading the weight payload or recomputing the model checksum.
+The installed model is `canary-1b-v2-Q5_K_M.gguf`, the default quantization for Canary 1B v2 in the catalog at the time. Its GGUF header and tensor directory were read without loading the weight payload or recomputing the model checksum.
 
 | Property | Observed value |
 | --- | ---: |

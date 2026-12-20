@@ -88,8 +88,8 @@ pub fn render_visual_qa(output: &std::path::Path) -> anyhow::Result<()> {
     cx.capture_screenshot(window.into())?
         .save(output.join("models-filtered.png"))?;
 
-    // Cloud sits below the fold, so it gets a window tall enough to show it.
-    let tall = cx.open_window(gpui::size(gpui::px(960.0), gpui::px(1500.0)), {
+    // Keep the model trigger near the bottom to exercise upward menu placement.
+    let tall = cx.open_window(gpui::size(gpui::px(960.0), gpui::px(900.0)), {
         let controller = controller.clone();
         move |_, cx| cx.new(|cx| ui::RootView::new(controller, cx))
     })?;
